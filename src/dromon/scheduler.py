@@ -180,6 +180,7 @@ from dromon.handoff import Handoff
 from dromon.handoff import select as select_handoff
 from dromon import requestkeys, sessionname
 from dromon import commitruns, machinestatus, runparams, runs
+from dromon import runregistry
 from dromon.protocol import RUNS_BUDGET_BYTES, RUNS_LIMIT_DEFAULT
 from dromon.engine_environment import BASE_ENVIRONMENT, allowlisted
 from dromon.requestkeys import (
@@ -3052,6 +3053,9 @@ class Scheduler:
         self._facts_told: dict[str, str] = {}
         """Background process scans started during recovery, kept until they finish."""
         self._run_commands: dict[str, tuple[str, ...]] = {}
+        self._run_policies: dict[str, runregistry.RunPolicy] = {}
+        self._registry_busy = 0
+        self._run_registry_initialized = False
         """The commands the project declares for runs, by name."""
         self._commit_commands: dict[str, tuple[str, ...]] = {}
         """Round 14, item 1. The commands a line may start on a commit it names."""
@@ -5838,14 +5842,16 @@ class Scheduler:
         parameters: Mapping[str, Mapping[str, runparams.RunParameter]] | None = None,
         slot_lease: str | None = None,
         queue_max_age_seconds: int = DEFAULT_QUEUE_MAX_AGE_SECONDS,
+        policies: Mapping[str, runregistry.RunPolicy] | None = None,
+        check_only: bool = False,
     ) -> None:
         """Declare the commands lines may start as runs, and the commit commands
         with the refs their commits must be in, as the project file does at start
-        and reload. A run already started is unaffected. **Task of 2026-11-05, item
-        3.** ``parameters`` gives each command's parameters, which the project file
-        has checked against its placeholders. A command's placeholders and
-        parameters are checked again here, so a caller that is not the project file
-        cannot declare a placeholder without a pattern."""
+        and reload. Changes affecting an open or queued command are refused.
+        **Task of 2026-11-05, item 3.** ``parameters`` gives each command's
+        parameters, which the project file has checked against its placeholders.
+        A command's placeholders and parameters are checked again here. A caller
+        outside the project parser cannot declare a placeholder without a pattern."""
         commands_given = {name: tuple(argv) for name, argv in commands.items()}
         commits_given = {
             name: tuple(argv) for name, argv in (commit_commands or {}).items()
@@ -5855,12 +5861,85 @@ class Scheduler:
         }
         for name, argv in {**commands_given, **commits_given}.items():
             runparams.check_declared(argv, declared.get(name, {}))
+        next_policies = dict(policies or {})
+        if set(next_policies) - set(commands_given) - set(commits_given):
+            raise runs.RunRefused("a run policy names no declared command")
+        changed = {
+            name
+            for name in set(self._run_commands)
+            | set(self._commit_commands)
+            | set(commands_given)
+            | set(commits_given)
+            if (
+                self._run_commands.get(name),
+                self._commit_commands.get(name),
+                self._run_parameters.get(name),
+                self._run_policies.get(name),
+                self._commit_refs,
+                self._run_slot,
+                self._queue_max_age,
+            )
+            != (
+                commands_given.get(name),
+                commits_given.get(name),
+                declared.get(name),
+                next_policies.get(name),
+                tuple(commit_refs),
+                slot_lease,
+                queue_max_age_seconds,
+            )
+        }
+        if (
+            self._run_registry_initialized
+            and changed
+            and (
+                self._registry_busy
+                or any(
+                    run.started.command in changed and run.blocks
+                    for run in self._state().runs.values()
+                )
+                or any(
+                    entry.command in changed
+                    for entry in self._state().queued_runs.values()
+                )
+            )
+        ):
+            raise runs.RunRefused(
+                "cannot change a command while its run is open or starting"
+            )
+        if check_only:
+            return
         self._run_commands = commands_given
         self._commit_commands = commits_given
         self._commit_refs = tuple(commit_refs)
         self._run_parameters = declared
         self._run_slot = slot_lease
         self._queue_max_age = queue_max_age_seconds
+        self._run_policies = next_policies
+        self._run_registry_initialized = True
+
+    def run_config_digest(self) -> str:
+        """The registry that authorizes and resolves supervised commands."""
+        return runregistry.fingerprint(
+            self._run_commands,
+            self._commit_commands,
+            self._commit_refs,
+            self._run_parameters,
+            self._run_slot,
+            self._queue_max_age,
+            self._run_policies,
+        )
+
+    def _run_authorization(self, line_id: str, command: str) -> str:
+        policy = self._run_policies.get(command)
+        if policy is None:
+            return "legacy-unrestricted"
+        if line_id in policy.lines:
+            return f"runs.policies.{command}:line:{line_id}"
+        role = self._run_role(line_id)
+        if role is not None and role in policy.roles:
+            return f"runs.policies.{command}:role:{role}"
+        raise runs.RunRefused(f"runs.policies.{command} does not allow line {line_id}")
 
     def _run_role(self, line_id: str) -> str | None:
         seat = self._state().seats.get(line_id)
@@ -5999,6 +6078,8 @@ class Scheduler:
                     "a run of yours is queued, so no other starts:"
                     f" {self._queue_line(waiting)}"
                 )
+        self._run_authorization(line_id, command)
+        config_digest = self.run_config_digest()
         try:
             prepared = runparams.prepare(
                 self._run_argv(command, commit),
@@ -6008,6 +6089,10 @@ class Scheduler:
             argv = await runparams.match(prepared)
         except runparams.ParameterRefused as error:
             raise runs.RunRefused(str(error)) from error
+        if config_digest != self.run_config_digest():
+            raise runs.RunRefused(
+                "run registry changed during parameter validation, retry"
+            )
         refusal = self._run_refusal(line_id, writes=commit is None)
         if refusal is not None:
             raise runs.RunRefused(refusal)
@@ -6036,17 +6121,20 @@ class Scheduler:
                 content = (
                     None if commit is not None else await self._content_of(line_id)
                 )
+                if config_digest != self.run_config_digest():
+                    raise runs.RunRefused("run registry changed while queuing, retry")
+                self._run_authorization(line_id, command)
                 return self._enqueue_run(
                     line_id, command, previous, commit, arguments, waits, content
                 )
         admitted_by = self._gate_start(line_id)
-        if admitted_by is None:
-            return await self._start_checked(line_id, command, latest_id, argv, commit)
+        self._registry_busy += 1
         try:
             return await self._start_checked(
                 line_id, command, latest_id, argv, commit, admitted_by
             )
         finally:
+            self._registry_busy -= 1
             self._admission_starting.discard(line_id)
 
     def _gate_start(self, line_id: str) -> str | None:
@@ -6548,6 +6636,15 @@ class Scheduler:
         head = None if commit is not None else read_head_commit(workdir)
         if head is not None and COMMIT_PATTERN.fullmatch(head) is None:
             head = None
+        main_dir = None if self._root is None else str(self._root.resolve())
+        main_head = None if self._root is None else read_head_commit(self._root)
+        if main_head is not None and COMMIT_PATTERN.fullmatch(main_head) is None:
+            main_head = None
+        main_tree = (
+            None
+            if self._root is None
+            else (await asyncio.to_thread(_tree_state, self._root))[0]
+        )
         if checkout is not None:
             # A fresh private home, so the commit's code finds none of the
             # operator's settings, credentials or caches by its home. It is not a
@@ -6593,6 +6690,13 @@ class Scheduler:
                     dirty,
                     start.admitted_by,
                     content,
+                    self._run_authorization(line_id, command),
+                    self.run_config_digest(),
+                    str(command_dir or workdir),
+                    main_head,
+                    main_tree,
+                    sys.executable,
+                    main_dir,
                 )
                 self._log.append(started)
             except BaseException:
@@ -17744,6 +17848,13 @@ def _run_view(
         "workdir_commit": started.workdir_commit,
         "dirty_paths": started.dirty_paths,
         "admitted_by": started.admitted_by,
+        "authorization": started.authorization,
+        "config_digest": started.config_digest,
+        "execution_dir": started.execution_dir,
+        "main_dir": started.main_dir,
+        "main_commit": started.main_commit,
+        "main_tree": started.main_tree,
+        "interpreter": started.interpreter,
         "workdir": started.workdir,
         "output_file": started.output_file,
         "pid": started.pid,
@@ -17923,6 +18034,15 @@ def _run_line(run: Run) -> str:
         f" {started.line_id}, started {started.started_at}, output"
         f" {started.output_file} in {started.workdir}"
     )
+    if started.execution_dir is not None:
+        head += (
+            f", execution checkout {started.execution_dir},"
+            f" main checkout {started.main_dir}"
+            f" at commit {started.main_commit}, tree {started.main_tree},"
+            f" supervisor interpreter {started.interpreter},"
+            f" run registry {started.config_digest},"
+            f" authorized by {started.authorization}"
+        )
     ended = run.ended
     if ended is None:
         return f"{head}, still running as process {started.pid}"

@@ -47,7 +47,7 @@ import time
 import traceback
 from datetime import UTC, datetime
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Protocol, cast
 
@@ -189,6 +189,7 @@ from dromon.model import (
     PeerKeyed,
     PeerOpened,
     ProjectOverridden,
+    RunRegistryReloaded,
     format_due,
     AgentAccess,
     AgentAddress,
@@ -1217,6 +1218,7 @@ class Daemon:
         except (
             InvalidField,
             EventRejected,
+            runs.RunRefused,
             restart.RestartRefused,
             DriverError,
             ConfigError,
@@ -1979,6 +1981,52 @@ class Daemon:
         )
         return {"scope": "project", **_landed(found, value is not None)}
 
+    def _set_run_registry(
+        self, config: ProjectConfig, *, check_only: bool = False
+    ) -> None:
+        self.scheduler.set_runs(
+            config.run_commands,
+            config.run_commit_commands,
+            config.run_commit_refs,
+            config.run_parameters,
+            config.run_slot_lease,
+            config.run_queue_max_age_seconds,
+            policies=config.run_policies,
+            check_only=check_only,
+        )
+
+    def _reload_runs(self, config: ProjectConfig, operator: str) -> dict[str, object]:
+        from dromon.runregistry import fingerprint
+
+        self._set_run_registry(config, check_only=True)
+        before = self.scheduler.run_config_digest()
+        after = fingerprint(
+            config.run_commands,
+            config.run_commit_commands,
+            config.run_commit_refs,
+            config.run_parameters,
+            config.run_slot_lease,
+            config.run_queue_max_age_seconds,
+            config.run_policies,
+        )
+        self.scheduler.ensure_operator(operator)
+        self.log.append(
+            RunRegistryReloaded(operator, before, after, self.scheduler.wall_due())
+        )
+        self._set_run_registry(config)
+        self.project = replace(
+            self.project,
+            run_commands=config.run_commands,
+            run_commit_commands=config.run_commit_commands,
+            run_commit_refs=config.run_commit_refs,
+            run_parameters=config.run_parameters,
+            run_slot_lease=config.run_slot_lease,
+            run_queue_max_age_seconds=config.run_queue_max_age_seconds,
+            run_policies=config.run_policies,
+        )
+        self.scheduler.kick_run_queue()
+        return {"runs_digest": after, "operator": operator}
+
     def _reload_project(self, args: dict[str, object]) -> dict[str, object]:
         """Read the project file again and apply its lines, limits and wake policy.
 
@@ -1988,11 +2036,28 @@ class Daemon:
         socket were built from them, and the daemon must restart to apply it.
         A refused reload changes nothing.
         """
-        if args:
-            raise ProtocolError(ErrorCode.BAD_REQUEST, "reload_project takes nothing")
+        if args and set(args) != {"runs_only", "operator"}:
+            raise ProtocolError(
+                ErrorCode.BAD_REQUEST, "reload_project takes runs_only and operator"
+            )
+        runs_only = args.get("runs_only", False)
+        if type(runs_only) is not bool:
+            raise ProtocolError(ErrorCode.BAD_REQUEST, "runs_only must be boolean")
         file = config_path(self.paths.state_dir)
         present = file.exists()
         config = load(file, self.paths.root) if present else ProjectConfig()
+        if runs_only:
+            operator = args.get("operator")
+            if (
+                runs_only is not True
+                or not isinstance(operator, str)
+                or ID_PATTERN.fullmatch(operator) is None
+            ):
+                raise ProtocolError(
+                    ErrorCode.BAD_REQUEST,
+                    "runs_only must be true and operator an identifier",
+                )
+            return self._reload_runs(config, operator)
         check_sandboxes(config, self.paths)
         try:
             check_engines(config)
@@ -2022,6 +2087,7 @@ class Daemon:
         terms = project_terms(config, self.paths)
         check_lines_sandboxed(config, self.log, self.scheduler)
         check_grok_profiles(config, self.paths, self.scheduler, self.registry_dir)
+        self._set_run_registry(config, check_only=True)
         for line_id in sorted(set(self.project.lines) - set(config.lines)):
             if line_id in self.log.state.lines:
                 self.scheduler.set_line_policy(line_id, None, None)
@@ -2038,14 +2104,7 @@ class Daemon:
         self.scheduler.set_machine_status(machine_status_path(config, self.paths))
         self.scheduler.set_session_name(config.session_name)
         self.scheduler.set_leases(config.lease_names, config.lease_ttl_seconds)
-        self.scheduler.set_runs(
-            config.run_commands,
-            config.run_commit_commands,
-            config.run_commit_refs,
-            config.run_parameters,
-            config.run_slot_lease,
-            config.run_queue_max_age_seconds,
-        )
+        self._reload_runs(config, self.scheduler.default_operator.operator_id)
         self.project = config
         self.project_file_present = present
         self.apply_project_values()
@@ -4706,6 +4765,7 @@ def run(
                 config.run_parameters,
                 config.run_slot_lease,
                 config.run_queue_max_age_seconds,
+                policies=config.run_policies,
             )
             check_lines_sandboxed(config, log, scheduler)
             unavailable = unavailable_sandbox_warning(config, log, scheduler)

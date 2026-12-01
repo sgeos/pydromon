@@ -323,3 +323,23 @@ their existing rules. No engine is launched in this mode.
 
 **Residual.** This change corrects the protection paths used by existing checks.
 It does not add a complete sandbox preflight for every replayed Claude Code line.
+
+## Routine output bounds
+
+**Round 21. Fact.** `dromon upgrade-check` bounds each default diagnostic to
+1024 UTF-8 bytes in both text and JavaScript Object Notation output. The start
+summary counts dormant profile warnings and lists at most eight affected profiles
+and sixteen role override names. The held check gives held, hibernated and retired
+counts. The floor check gives newer and unknown floor counts and whether ancestry
+mismatches, when those counts can be established. An unavailable floor remains an
+explicit warning or skip rather than a zero count.
+
+`--verbose` preserves the full diagnostic for each check in either output form.
+A truncated summary directs the operator to this option. The verdict and exit
+status always use the complete validation results, including a failed start.
+The presentation bound neither skips a validation nor changes its outcome.
+
+**Residual.** Output capture during validation is unchanged and can still consume
+memory proportional to the daemon's diagnostics. This change bounds presentation,
+not the validation subprocess or its diagnostic production. A long summary can
+omit names after the fixed list limits. The full diagnostic retains them.

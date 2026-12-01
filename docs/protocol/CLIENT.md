@@ -670,3 +670,14 @@ The lifecycle and workdir access flags are described in
 supervised commands, leases, roles, agent policy and federation modes and peers.
 The gate groups skipped and deselected tests by reason and prints bounded examples
 and the number of further tests per group.
+
+## Runs-only reload
+
+**Round 21.** `reload_project` also accepts exactly
+`{"runs_only": true, "operator": "NAME"}` on the operator client socket.
+It returns `runs_digest` and `operator` after the validated registry audit event
+is appended and the registry is installed. Invalid identifiers, malformed files
+and changes affecting an open or queued command are refused. No unrelated project
+settings apply. `dromon reload --runs-only --operator NAME` sends this request and
+prints its digest. An ordinary reload continues to apply the full supported set.
+See [Supervised Runs](../architecture/RUNS.md) for authorization and receipt fields.
