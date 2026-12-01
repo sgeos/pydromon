@@ -122,7 +122,11 @@ evidence, but must not gain broader authority through the governor.
 per governor principal and managed project.
 The issuer stores only its digest and a credential identifier, with project identity,
 purpose, policy binding, issuance time and expiry in protected state.
-Default lifetime is one day and maximum lifetime is seven days.
+Default lifetime is one day. The operator may explicitly authorize an absence grant
+of at most 90 days, with project, provider, daily caps and a fixed final expiry.
+The broker may renew one-day capabilities within that grant without enlarging scope.
+Renewal rechecks current policy, suspension and grant revocation at the managed daemon.
+There is no renewal beyond the final expiry and no renewal right for a model line.
 The capability grants the intersection of its scope and the current policy, never
 all operator operations.
 Only the governor broker stores the raw capability in an owner-only regular file
@@ -227,9 +231,13 @@ at 300 seconds.
 Persist trigger identifiers and cursors, so reconnects do not duplicate acts.
 An expired cursor requests a bounded snapshot and reports the gap.
 
-**Proposal.** Drought means the managed daemon's persisted time of last authenticated
-human input is older than `drought_seconds`, and all policy-managed lines are idle
-or held with at least one eligible item waiting.
+**Proposal.** Attention drought means the managed daemon's persisted time of last
+authenticated human input is older than `drought_seconds`, regardless of work state.
+Expose dispatch eligibility separately, including blocked, running, stalled and no
+eligible work. A running line cannot hide human absence. A daemon heartbeat proves
+reachability, not progress. Report stalled when no daemon-observed turn, tool or
+supervised-run progress arrives within a configured threshold, without automatically
+stopping work.
 Human input means a human-authenticated send, answer, release or explicit attention
 mark in that project.
 Status reads, client attachment, relay delivery, governor acts and remote mail do
@@ -293,8 +301,12 @@ An in-flight turn finishes only within its already enforced reservation.
 Do not migrate work to another provider unless its entry permits that provider and
 a new reservation succeeds.
 A window reset clears only that window's provider block, never a daily cap.
-Select eligible work by the earliest trusted provider expiry first, then backlog
-priority, with an operator-configured fairness floor across projects.
+Allocate one bounded turn per eligible project in stable project-identifier
+round-robin order before a project receives a second turn in that round.
+Inside each slot choose earliest trusted provider expiry, then backlog priority,
+file order and entry identifier. Unknown expiry sorts last. The fairness floor is
+one admission opportunity, not equal spending. Skip infeasible reservations and
+report why. Caps and quiet hours override fairness and expiry preference.
 Use quota otherwise due to expire only after all policy and accounting checks pass.
 Unknown windows receive no expiry preference.
 Do not start purposeless work merely to exhaust quota.
@@ -374,28 +386,155 @@ Rate limiting and caps survive restart.
 Changes to protocol schemas and replay semantics belong in their normative documents
 when each implementation phase is built.
 
-## Branch phases and verification
+## Implementation sequence
 
-**Proposal.** Every row is one independently reviewed branch with positive, negative,
-boundary, restart and cancellation tests before the next phase depends on it.
+**Proposal.** Each phase is independently useful and reviewed before activation.
+No phase starts unattended spending without all applicable enforcement.
 
-| Phase | Deliverable and required evidence |
+| Phase | One-branch deliverable and evidence |
 |---|---|
-| 1 | Managed-side policy evaluator and atomic audit events behind a disabled service. Tests deny missing grants, malformed schemas, forbidden acts, stale revisions and failed audit writes |
-| 2 | Restricted credential service and transport. Tests wrong purpose or project, expired and revoked credentials, rotation races, insecure files and operator-socket isolation |
-| 3 | Typed dispatch, question answers and hold grants. Tests forged question classes, handoff injection, duplicate keys, concurrent stale acts and compensating actions |
-| 4 | Local reservation ledger and enforced per-turn bounds. Tests concurrent cap admission, unknown prices, unfinished restart reservations and lineage propagation |
-| 5 | Cross-project provider allocator and window accounting. Tests duplicate receipts, conflicting accounts, partitions, resets, rollback and governor overhead charges |
-| 6 | Observation, paged audit and digest relays. Tests cursor gaps, redaction, duplicate delivery, route failure and source question preservation |
-| 7 | Wake strategies and read-only interface team. Tests drought attribution, quiet-hour boundaries, trigger coalescing and restart recovery |
-| 8 | Enable policy-scoped unattended dispatch after integration review. Tests a compromised governor line and managed-line escalation attempts against the full managed boundary |
+| 1 | Observation-only slice with managed-project allowlists, redacted fields, attention age, wake strategies and digest through the interface line. Test hostile text, cursor gaps, quiet hours, drought with running lines and relay retries. No act endpoint |
+| 2 | Managed policy snapshots and audit transactions with mutation disabled. Test concurrent revocation, policy replacement, same-key requests, storage exhaustion and crash boundaries |
+| 3 | Single-provider feasibility instrument for one project and one recurring task. Specify observable units, enforced turn bound, overhead, concurrent reservations and crash reconciliation. Real subscription experiments require separate operator authorization |
+| 4 | Scoped credential issuance and absence-grant renewal. Test revocation, expiry, unsafe paths, restored stores and connection isolation |
+| 5 | One-project typed dispatch using proven local accounting and effective execution confinement. Test cap races, task claims, completion evidence, retries and denied side effects |
+| 6 | Typed continuation answers and bounded hold grants. Test immutable resource bindings, stale questions, forged classes and compensation |
+| 7 | Provider allocator across projects. Test durable claim and settlement, partitions, lost replies, rollover and replay before enabling cross-project spending |
+| 8 | Optional planning team and fairness integration after corpus evaluation. Test charged causal lineage and hostile proposals end to end |
 
-**Proposal.** Phases 2 and 3 remain incapable of starting spending work until phases
-4 and 5 supply the required reservations.
-Security tests send hostile requests directly to the managed service rather than
-testing only a cooperative governor model.
-Use scripted engines for integration tests and require operator approval for any
-live subscription experiment.
+**Inference.** Phase 3 may establish that no installed subscription provider supports
+strict monetary bounds. In that case phases 1 and 2 remain useful, and dispatch stays
+unavailable for that provider. A stop signal is not proof of an upper bound on
+provider-side use already in flight.
+**Proposal.** Record the feasibility result with units, measurement source, freshness,
+enforced limits, cancellation overshoot and unknowns. Require repeated capped turns,
+simultaneous admission, crash recovery and accounting of governor overhead.
+Do not replace an absent proof with estimated prices.
+
+## Additional enforcement contracts from review
+
+**Fact.** Independent reviews of the first design found missing ordering and settlement
+contracts, execution-permission gaps and unproven unattended usefulness.
+**Inference.** The following requirements resolve specification gaps, not demonstrated
+implementation vulnerabilities.
+
+**Proposal.** The managed act linearizes at one durable transaction under the daemon's
+serialized state writer. That transaction validates credential and absence-grant
+generation, expiry, policy and backlog snapshot revisions, resource revision,
+request-key uniqueness, budget admission and service epoch, then records the act and
+its state changes together. Policy installation, suspension, revocation and compaction
+use the same ordering. A revocation committed first prevents the act. An act committed
+first remains auditable and may require compensation.
+Receipt lookup and every observation page reauthenticate against current scope and
+redact previously visible data when permission narrowed. Key rotation does not grant
+access to another principal's receipts.
+
+**Proposal.** Distributed funds move through durable reserved, claimed, executing,
+settled or uncertain states. The allocator reserves before issuing a receipt.
+The managed daemon atomically claims a receipt for one turn and persists that claim
+before starting execution. Lost acknowledgments, expiry and revocation leave the
+maximum encumbered, never available for another allocation.
+Settlement comes only from the managed accounting service with trusted bounded
+usage evidence, not a line's completion claim. It is idempotent by reservation and
+settlement revision. Only a proven never-started claim may refund fully.
+Uncertain partial use consumes the reserved maximum.
+Charge admitted maxima to the admission day and retain their encumbrance across
+midnight until settlement. Next-day admissions use a separate daily bucket.
+Receipts bind issuer, account, project, entry, task, turn, grant, credential and policy
+generations, day and maximum amount.
+Use authenticated transport and standard Ed25519 signatures with operator-installed
+issuer keys and explicit key identifiers. Rotation preserves verification of old
+encumbered claims but cannot authorize new ones with a revoked key.
+Reconcile both durable ledgers after crashes before releasing funds.
+Tampered, missing or conflicting evidence leaves spending stopped.
+
+**Proposal.** Effective permissions are checked at every governor-induced turn.
+An eligible execution profile denies network publication endpoints, repository
+administration writes, credential agents and keychain access, operator sockets,
+protected settings and secret paths. Shell and external-service tools are unavailable
+unless operating system confinement independently prevents forbidden effects.
+Prompt restrictions and shell-command string matching are insufficient.
+In particular, denying Git metadata alone cannot prevent another worktree or an
+external service from merging. Refuse unattended execution on an engine or host where
+the full prohibition cannot be established. A security test must attempt push,
+merge, publication and secret access through every offered tool.
+All downstream wakes carry daemon-owned grant lineage. Combining mail from distinct
+grants requires a fresh reservation charged conservatively to each affected scope,
+or explicit refusal. Line-written identifiers cannot create lineage.
+
+**Proposal.** A continuation question is created only by the scheduler transition
+that exhausts an authorized task's bounded turn grant.
+Its immutable schema binds question class and version, entry and template digests,
+line incarnation, task instance, hold generation and the single answer effect.
+The answer handler is a pure typed state transition validated in the act transaction.
+Task reassignment, a new hold or any binding mismatch makes the question stale.
+Neither arbitrary text nor a completion file can create this class.
+
+**Proposal.** The initial recurring task is an operator-approved documentation link
+check over fixed source and result scopes using a configured supervised command.
+Each occurrence has a unique identifier and one durable claim, with at most one
+active task per entry. A daemon-owned run receipt must bind the occurrence, command
+digest and input revision and report exit zero before completion.
+Line-written files and a claimed green result are not completion evidence.
+Retry a failed run twice, after 60 and 300 seconds within the same turn and cost
+limits. Unknown outcomes reconcile the existing run identifier before retry.
+After exhaustion mark failed and block dependents, while independent entries continue.
+No eligible work produces an explicit digest reason.
+Dynamic handoff discoveries remain candidates requiring an installed template.
+
+**Proposal.** Policy, backlog and capability installation traverse trusted ancestor
+directories by descriptors without following links, validate owner and mode on opened
+descriptors and reject multiply linked files.
+Create unique files exclusively, flush file and directory metadata, then atomically
+replace and commit the immutable parsed snapshot and digest.
+Transfer capabilities through an authenticated broker-install operation, never ordinary
+terminal output. Reject boolean numeric fields, noncanonical identifiers, duplicate
+semantic names, unbounded nesting and oversized collections before allocation.
+Normalize dates to Coordinated Universal Time and integers to bounded decimal values.
+A torn write disables mutation.
+Restored backups require explicit operator recovery with a fresh epoch and revoked
+prior credentials before mutation resumes. Silent rollback is unsupported.
+Detecting malicious rollback of the entire trusted host is outside the threat model.
+
+**Proposal.** Observation defaults to project identity, attention timestamp, fixed
+state codes, issue identifiers and counts. Free-text bodies require explicit field
+and resource selectors and disclosure screening, which alone is not proof of privacy.
+Bind cursors to principal, project, current policy generation and audit epoch.
+Distinguish unavailable, stale, redacted and zero issues.
+Bound each response to 64 KiB, each retained rationale to 1024 bytes and each principal's
+audit and deduplication allocation to 64 MiB by default.
+Stop admission before that allocation fills, retaining a separate 8 MiB operator
+recovery reserve for revocation and suspension. Denied attempts past admission limits
+increment bounded counters rather than bypassing storage caps.
+Never evict a live deduplication key merely to admit another act.
+Collection and digest assembly are deterministic. Any triggered model turn consumes
+a governor reservation and remains subject to coalescing and daily caps.
+
+## Blocking coverage and operator choices
+
+**Fact.** No corpus measurement in this design establishes what fraction of real
+questions or holds the proposed classes can clear.
+**Inference.** Typed continuation can clear mechanical turn exhaustion, but human
+judgment, unclear requirements, unavailable credentials and forbidden publication
+may constitute most blocking in some projects.
+**Proposal.** In observation mode classify a consented sample into typed-continuation,
+new policy required, judgment, forbidden effect, accounting unknown and other.
+Report counts, denominator, sampling interval and unresolved cases without claiming
+representativeness. Measure eligible and actually cleared fractions separately.
+
+**Open question.** The operator may choose policy-scoped free-text answers to improve
+coverage. That trades deterministic semantic authorization for model judgment and
+increases prompt-injection and mistaken-answer risk.
+No such authority is included by default.
+A future design would require explicit scope, bounded consequence, provenance,
+review sampling and separate approval. It still cannot grant forbidden task effects.
+
+**Proposal.** Natural-language operator input creates a proposed template with its
+source message identifier and candidate digest. Validation produces a reviewable
+diff, then the local operator explicitly installs that exact digest in the managed
+project. Corrections supersede the proposal and invalidate queued approvals.
+The interface acknowledges installation by revision. Merely discussing or forwarding
+a proposal never installs it. During absence only already authorized templates run.
 
 ## Port plan and deliberate limits
 
