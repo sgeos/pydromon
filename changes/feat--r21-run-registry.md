@@ -4,3 +4,4 @@ Type: Added
 - Operator runs-only registry reload with validation, open and queued command protection, and an event log audit.
 - Separate execution and main checkout provenance, supervisor interpreter and run registry digest in run status and completion evidence.
 - Bounded upgrade summaries with full diagnostics through `--verbose` and unchanged validation outcomes.
+- Starts recheck policy, ownership, working directory access and prepared directory identity before recording and releasing the command.

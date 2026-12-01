@@ -872,3 +872,6 @@ collapsed and arrays are sorted. An unknown command or key is refused. A missing
 command policy preserves the existing access checks. A present empty policy
 permits no start. Either a matching line or current role grants policy permission,
 subject to the existing ownership and working directory checks.
+Default deny applies only to commands that name a policy. Omitting a policy keeps
+access open to every line that meets the existing checks. Name a policy for any
+command that matters.

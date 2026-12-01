@@ -1680,6 +1680,10 @@ or its current role identifier in the corresponding allow list. An empty policy
 denies every line. Role permission never grants a reading seat writing access or
 lets a seat start a role run while another seat owns the role.
 
+Default deny applies only to commands that name a policy. Omitting a policy
+keeps access open to every line that meets the existing checks. Name a policy
+for any command that matters.
+
 ```toml
 [runs.commands]
 proof = ["./scripts/proof.sh"]
@@ -1695,6 +1699,11 @@ rule, or the matching role rule, or `legacy-unrestricted`, in
 Authorization is checked before parameter matching, before queueing and again
 before recording the start. A denied start launches no command and records no
 start. A queued start is checked again when it begins.
+Immediately before recording the start, the scheduler rechecks policy permission,
+role ownership, working directory access and the prepared working directory and
+role identity. These checks and the event append form one uninterrupted critical
+section on the daemon event loop. A refusal abandons the prepared supervisor
+before releasing its command. Commit commands still permit reading access.
 
 The operator uses `dromon reload --runs-only --operator NAME` to reread the project
 file and replace only the run registry. The normal full reload also audits its

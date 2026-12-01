@@ -1968,6 +1968,8 @@ class _RunStart:
     environment: dict[str, str]
     admitted_by: str | None = None
     """The operator whose override admitted the run, for its receipt."""
+    role_id: str | None = None
+    """The scope checked before preparation began."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -6197,6 +6199,7 @@ class Scheduler:
             workdir,
             environment,
             admitted_by,
+            self._run_role(line_id),
         )
         if commit is None:
             return await self._launch_run(start, None)
@@ -6671,6 +6674,24 @@ class Scheduler:
                 # Review of round 17, finding 1. Built inside the guard, so a
                 # validation error here ends the supervisor and does not leave it to
                 # the collector.
+                # The scheduler mutates configuration and the log on one event
+                # loop. This final check and append contain no await, so they are
+                # one critical section with respect to permission changes. A port
+                # with concurrent writers must hold their shared lock here.
+                authorization = self._run_authorization(line_id, command)
+                refusal = self._run_refusal(line_id, writes=commit is None)
+                if refusal is not None:
+                    raise runs.RunRefused(refusal)
+                if self._run_role(line_id) != start.role_id:
+                    raise runs.RunRefused("run role changed during preparation, retry")
+                try:
+                    current_workdir = Path(os.path.realpath(self._workdir_of(line_id)))
+                except LineToolRefused as error:
+                    raise runs.RunRefused(str(error)) from error
+                if current_workdir != workdir:
+                    raise runs.RunRefused(
+                        "run working directory changed during preparation, retry"
+                    )
                 started = RunStarted(
                     run_id,
                     line_id,
@@ -6690,7 +6711,7 @@ class Scheduler:
                     dirty,
                     start.admitted_by,
                     content,
-                    self._run_authorization(line_id, command),
+                    authorization,
                     self.run_config_digest(),
                     str(command_dir or workdir),
                     main_head,

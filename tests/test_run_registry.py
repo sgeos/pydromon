@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from dromon.model import (
     OwnershipChanged,
     RoleDeclared,
     RunRegistryReloaded,
+    RunStarted,
     SeatBound,
 )
 from dromon.paths import project_paths
@@ -113,6 +115,92 @@ def test_role_policy_preserves_ownership_and_write_requirements(tmp_path: Path) 
         run = asyncio.run(scheduler.start_run("alpha", "gate", "none"))
         assert run.authorization == "runs.policies.gate:role:core"
         wait_for_supervisor(scheduler, run.run_id)
+
+
+@pytest.mark.parametrize("phase", ["before-launch", "supervisor-ready"])
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("read", "only read"),
+        ("owner", "only role core's owner"),
+        ("workdir", "working directory changed"),
+    ],
+)
+def test_permission_changes_during_preparation_refuse_before_command_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    change: str,
+    reason: str,
+) -> None:
+    """Includes audit's revoke-before-launch probe and the final launch suspension."""
+    (tmp_path / "reports").mkdir()
+    alternate = tmp_path / "alternate"
+    alternate.mkdir()
+    marker = tmp_path / "executed"
+    with EventLog(tmp_path / "events.sqlite") as log:
+        scheduler = scheduler_on(log, tmp_path)
+        for name in ("alpha", "beta"):
+            scheduler.create_line(name, HAIKU, Strategy.SUBSCRIPTION)
+        if change == "owner":
+            for event in (
+                OperatorRegistered("ana"),
+                RoleDeclared("core", "."),
+                SeatBound("alpha", "core", True),
+                SeatBound("beta", "core", True),
+                OwnershipChanged(
+                    "core", "alpha", None, OwnershipCause.DECLARED, ANA, None, AT
+                ),
+            ):
+                log.append(event)
+        scheduler.set_runs(
+            {
+                "gate": python_command(
+                    f"from pathlib import Path; Path({str(marker)!r}).touch()"
+                )
+            },
+            policies={"gate": RunPolicy(("alpha",))},
+        )
+
+        def revoke() -> None:
+            if change == "owner":
+                scheduler.give_ownership(ANA, "core", "beta")
+            else:
+                config = (
+                    LineConfig(workdir_access=WorkdirAccess.READ)
+                    if change == "read"
+                    else LineConfig(workdir=str(alternate))
+                )
+                scheduler.configure_line("alpha", config)
+
+        if phase == "before-launch":
+            original = scheduler._launch_run  # pyright: ignore[reportPrivateUsage]
+
+            async def before_launch(
+                start: scheduler_module._RunStart,  # pyright: ignore[reportPrivateUsage]
+                commit: str | None,
+            ) -> RunStarted:
+                revoke()
+                return await original(start, commit)
+
+            monkeypatch.setattr(scheduler, "_launch_run", before_launch)
+        else:
+            worker = scheduler._process_worker  # pyright: ignore[reportPrivateUsage]
+            original_worker = worker.run
+
+            async def after_ready[T](
+                function: Callable[[], T], discard: Callable[[T], None] | None = None
+            ) -> T:
+                result = await original_worker(function, discard)
+                if isinstance(result, runs.Launched):
+                    revoke()
+                return result
+
+            monkeypatch.setattr(worker, "run", after_ready)
+        with pytest.raises(runs.RunRefused, match=reason):
+            asyncio.run(scheduler.start_run("alpha", "gate", "none"))
+        assert not log.state.runs
+        assert not marker.exists()
 
 
 def test_runs_only_reload_is_validated_logged_and_isolated(
