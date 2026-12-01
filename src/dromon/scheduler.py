@@ -11270,14 +11270,19 @@ class Scheduler:
                 if provider is None
                 else self._state().effective_budget(provider, self._wall_clock())
             )
-            if not below_handoff_threshold(self._state().roles[role_id], budget) or (
+            if (
                 budget is not None
-                and budget.resets_at is not None
-                and parse_due(budget.resets_at) <= self._wall_clock()
+                and budget.remaining_percent is not None
+                and budget.remaining_percent
+                > self._state().roles[role_id].handoff_below_percent
+                and (
+                    budget.resets_at is None
+                    or self._wall_clock() < parse_due(budget.resets_at)
+                )
             ):
                 raise LineToolRefused(
                     "the budget handoff request has lapsed because the current"
-                    " budget is no longer known to be below the role's threshold"
+                    " budget is above the role's threshold"
                 )
 
     def take_ownership(self, line_id: str, reason: str) -> tuple[Plan, str]:
@@ -11548,8 +11553,10 @@ class Scheduler:
                     if provider is None
                     else state.effective_budget(provider, self._wall_clock())
                 )
-                if below_handoff_threshold(role, budget) and (
+                if (
                     budget is not None
+                    and budget.remaining_percent is not None
+                    and budget.remaining_percent <= role.handoff_below_percent
                     and (
                         budget.resets_at is None
                         or self._wall_clock() < parse_due(budget.resets_at)
@@ -11675,6 +11682,8 @@ class Scheduler:
             format_due(now),
             window,
         )
+        if not state.accepts_budget(budget):
+            return
         if not self._append_or_say(budget, f"the budget of {provider}"):
             return
         effective = self._state().effective_budget(provider, now)

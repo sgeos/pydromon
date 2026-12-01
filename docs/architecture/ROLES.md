@@ -448,15 +448,19 @@ statement's output says so. A threshold of 0 never asks.
 Budget requests lapse when their observed reset passes or the current budget is
 no longer known to be below the threshold. Before delivery and after budget
 observations, the daemon acknowledges superseded harness requests and sends a
-withdrawal notice. These existing mail events preserve withdrawal across restart.
+withdrawal notice. Acknowledgement also clears suppression for the corresponding
+provider and role so a new low window can request another handoff. These mail
+events preserve withdrawal and rearming across restart.
 Old requests are recognized only by the harness sender and its fixed role prefix.
 An arbitrary line message cannot withdraw another request through this mechanism.
 
 The relinquishment tool accepts `cause` as `budget` or `voluntary`, with
 `voluntary` as the default for compatibility. A budget request instructs the owner
 to use `budget`. The daemon rechecks the current observation both at the tool call
-and at deferred settlement. An unknown or expired budget refuses that handoff with
-a reason. Voluntary handoffs retain their existing behavior. This explicit cause
+and at deferred settlement. Only a current observation above the threshold refuses
+that handoff as lapsed. Zero and equality with the threshold permit completion.
+An unknown or expired observation does not demonstrate recovery and does not refuse
+completion. Voluntary handoffs retain their existing behavior. This explicit cause
 does not infer intent from free text in a handoff note. A caller that omits the
 budget cause still requests a voluntary transfer.
 
@@ -675,8 +679,12 @@ snapshots are kept separately in the event log, and the provider budget is the l
 remaining percentage among windows whose resets have not passed, with that window's
 reset time. A positive report cannot replace a stated zero while its reset has not
 passed. A role owner receives one handoff request when its provider budget crosses
-below the role threshold. It is re-armed only after the provider budget rises above
-the threshold.
+below the role threshold. It is rearmed after the provider budget rises above the threshold or its request
+is acknowledged. Already expired snapshots and observations older than the retained
+snapshot cannot replace it. For one named window, an earlier reset generation cannot
+replace a later one even if it arrived later. Observation ordering and reset generation
+checks apply during replay as well as when an engine reports a snapshot. Previously,
+window reports replaced the stored observation without these ordering checks.
 An engine also reports a spent budget at a plan limit, which becomes `budget_stated`
 with `remaining_percent` 0, `source` `engine`, and the reset time where one was given
 in the model's form. **Implemented.** The classification of each engine is as follows,

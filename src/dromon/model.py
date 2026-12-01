@@ -3400,6 +3400,40 @@ class State:
         held = self.role_holders.get(role_id)
         return RoleHolder.FILE if held is None else held.holder
 
+    def accepts_budget(self, budget: BudgetStated) -> bool:
+        """Keep window observations ordered by observation time and reset generation.
+
+        A delayed snapshot cannot recover an active low window. Unwindowed
+        statements remain explicit overrides, subject to observation ordering.
+        """
+        stated = parse_due(budget.stated_at)
+        windows = self.budget_windows.get(budget.provider, {})
+        previous = (
+            windows.get(budget.window)
+            if budget.window is not None
+            else self.budgets.get(budget.provider)
+        )
+        if budget.window is None:
+            return all(
+                parse_due(item.stated_at) <= stated
+                for item in (*windows.values(), *((previous,) if previous else ()))
+            )
+        if budget.resets_at is not None and parse_due(budget.resets_at) <= stated:
+            return False
+        if previous is None:
+            # A provider-wide statement also orders later window observations.
+            previous = self.budgets.get(budget.provider) if not windows else None
+        if previous is None:
+            return True
+        if parse_due(previous.stated_at) > stated:
+            return False
+        if previous.window == budget.window and previous.resets_at is not None:
+            if budget.resets_at is None:
+                return False
+            if parse_due(budget.resets_at) < parse_due(previous.resets_at):
+                return False
+        return True
+
     def effective_budget(self, provider: str, now: datetime) -> BudgetStated | None:
         """The provider's latest unwindowed statement, or its lowest remaining
         window snapshot whose reset has not passed at ``now``. A provider with only
@@ -3940,6 +3974,17 @@ class State:
                 self._put_message(event.message_id, replace(message, read=True))
             case MessageAcknowledged():
                 message = self.messages[event.message_id]
+                if message.sender == HARNESS:
+                    for provider, role_id in tuple(self.budget_handoffs):
+                        if (
+                            message.body.startswith(
+                                "Dromon asks you to prepare a handoff of role "
+                                f"{role_id} to "
+                            )
+                            and f"since its provider {provider}'s stated budget is "
+                            in message.body
+                        ):
+                            self.budget_handoffs.discard((provider, role_id))
                 self._put_message(
                     event.message_id,
                     replace(message, acknowledged=True, closed_reason=event.reason),
@@ -4169,6 +4214,8 @@ class State:
                 self.briefs[event.line_id] = event
                 self.mail_since_brief.pop(event.line_id, None)
             case BudgetStated():
+                if not self.accepts_budget(event):
+                    return
                 if event.window is None:
                     self.budget_windows.pop(event.provider, None)
                     self.budgets[event.provider] = event

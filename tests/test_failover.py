@@ -428,7 +428,7 @@ def test_a_low_budget_asks_the_owner_to_prepare_a_handoff(world: World) -> None:
 
 
 @pytest.mark.parametrize("reset", [False, True])
-def test_a_stale_budget_request_is_withdrawn_and_cannot_move_the_role(
+def test_a_stale_budget_request_is_withdrawn_and_recovery_refuses_a_transfer(
     world: World, reset: bool
 ) -> None:
     world.scheduler.state_budget(
@@ -450,10 +450,16 @@ def test_a_stale_budget_request_is_withdrawn_and_cannot_move_the_role(
         "withdrew budget handoff request" in text
         for text in world.mail(HARNESS, "alpha")
     )
-    with pytest.raises(LineToolRefused, match="lapsed"):
+    if reset:
+        # An expired observation is not affirmative evidence of recovery.
         world.scheduler.relinquish_ownership("alpha", "done", "beta", None, "budget")
-    assert world.owner() == "alpha"
-    world.scheduler.relinquish_ownership("alpha", "voluntary", "beta", None)
+    else:
+        with pytest.raises(LineToolRefused, match="lapsed"):
+            world.scheduler.relinquish_ownership(
+                "alpha", "done", "beta", None, "budget"
+            )
+        assert world.owner() == "alpha"
+        world.scheduler.relinquish_ownership("alpha", "voluntary", "beta", None)
     assert world.owner() == "beta"
 
 
@@ -765,3 +771,141 @@ def test_a_reset_time_in_another_form_is_dropped_from_the_budget(
     budget = world.log.state.budgets[CLAUDE]
     assert budget.remaining_percent == 0 and budget.resets_at is None
     assert budget.note == "Claude subscription plan limit reached"
+
+
+def pending_budget_requests(world: World) -> list[str]:
+    return [
+        key
+        for key, message in world.log.state.messages.items()
+        if message.sender == HARNESS
+        and not message.acknowledged
+        and message.body.startswith(
+            "Dromon asks you to prepare a handoff of role core to "
+        )
+    ]
+
+
+@pytest.mark.parametrize("windowed", [False, True])
+def test_a_reset_rearms_budget_requests_and_replays(
+    world: World, windowed: bool
+) -> None:
+    reset = format_due(world.now + timedelta(seconds=60))
+    if windowed:
+        world.scheduler.engine_budget_reported("alpha", 9, reset, "first", "five_hour")
+    else:
+        world.scheduler.state_budget(CLAUDE, 9, reset, "first")
+    (old,) = pending_budget_requests(world)
+    world.now += timedelta(seconds=61)
+    world.scheduler._expire_budget_requests()  # pyright: ignore[reportPrivateUsage]
+    assert not pending_budget_requests(world)
+    assert (CLAUDE, "core") not in world.log.state.budget_handoffs
+    with EventLog(world.log.path) as replayed:
+        assert replayed.state.messages[old].acknowledged
+        assert (CLAUDE, "core") not in replayed.state.budget_handoffs
+    reset = format_due(world.now + timedelta(hours=5))
+    world.scheduler.engine_budget_reported(
+        "alpha", 8, reset, "next window", "five_hour"
+    )
+    (new,) = pending_budget_requests(world)
+    assert new != old
+    with EventLog(world.log.path) as replayed:
+        assert (CLAUDE, "core") in replayed.state.budget_handoffs
+        assert not replayed.state.messages[new].acknowledged
+
+
+@pytest.mark.parametrize("remaining", [0, DEFAULT_HANDOFF_BELOW_PERCENT])
+@pytest.mark.parametrize("deferred", [False, True])
+def test_a_prepared_budget_transfer_proceeds_at_or_below_the_threshold(
+    tmp_path: Path, remaining: int, deferred: bool
+) -> None:
+    world = World(tmp_path / "ask", failover=FailoverPolicy.ASK)
+
+    async def transfer() -> None:
+        world.state_budget(CLAUDE, 9)
+        if deferred:
+            task = asyncio.create_task(asyncio.sleep(60))
+            world.scheduler._running["alpha"] = task  # pyright: ignore[reportPrivateUsage]
+        else:
+            task = None
+            world.state_budget(CLAUDE, remaining)
+            assert len(pending_budget_requests(world)) == 1
+        try:
+            world.scheduler.relinquish_ownership(
+                "alpha", "prepared", "beta", None, "budget"
+            )
+            if deferred:
+                world.state_budget(CLAUDE, remaining)
+                assert len(pending_budget_requests(world)) == 1
+                world.scheduler._settle_relinquish("alpha")  # pyright: ignore[reportPrivateUsage]
+            assert world.owner() == "beta"
+        finally:
+            if task is not None:
+                world.scheduler._running.pop("alpha", None)  # pyright: ignore[reportPrivateUsage]
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    try:
+        asyncio.run(transfer())
+    finally:
+        world.log.close()
+
+
+@pytest.mark.parametrize(
+    "stale_kind",
+    [
+        "expired",
+        "older_generation",
+        "older_observation",
+        "expired_replay",
+        "older_generation_replay",
+    ],
+)
+def test_stale_window_observations_preserve_the_current_low_budget(
+    world: World, stale_kind: str
+) -> None:
+    reset = format_due(world.now + timedelta(hours=5))
+    world.scheduler.engine_budget_reported("alpha", 9, reset, "current", "five_hour")
+    (request,) = pending_budget_requests(world)
+    budget = world.log.state.effective_budget(CLAUDE, world.now)
+    assert budget is not None
+    if stale_kind == "older_observation":
+        # Replay must also reject an older observation of the same generation.
+        world.log.append(
+            BudgetStated(
+                CLAUDE,
+                50,
+                reset,
+                BudgetSource.ENGINE,
+                "delayed",
+                format_due(world.now - timedelta(seconds=1)),
+                "five_hour",
+            )
+        )
+    else:
+        stale_reset = format_due(
+            world.now
+            + timedelta(seconds=-1 if stale_kind.startswith("expired") else 60)
+        )
+        world.now += timedelta(seconds=1)
+        if stale_kind.endswith("_replay"):
+            world.log.append(
+                BudgetStated(
+                    CLAUDE,
+                    50,
+                    stale_reset,
+                    BudgetSource.ENGINE,
+                    "delayed",
+                    format_due(world.now),
+                    "five_hour",
+                )
+            )
+        else:
+            world.scheduler.engine_budget_reported(
+                "alpha", 50, stale_reset, "delayed", "five_hour"
+            )
+    world.scheduler._expire_budget_requests()  # pyright: ignore[reportPrivateUsage]
+    assert world.log.state.effective_budget(CLAUDE, world.now) == budget
+    assert pending_budget_requests(world) == [request]
+    with EventLog(world.log.path) as replayed:
+        assert replayed.state.effective_budget(CLAUDE, world.now) == budget
+        assert not replayed.state.messages[request].acknowledged
