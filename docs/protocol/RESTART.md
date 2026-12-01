@@ -381,3 +381,22 @@ line executable resolver, which deliberately refuses executable files in tempora
 or line-writable directories. No line configuration can select this smoke entry
 point or supply its command. Recording tests similarly inject their known stand-in
 when they exercise process framing rather than executable selection.
+
+## Source separated startup notes
+
+Fact. Engine checks give the checking daemon an inherited anonymous file descriptor
+for its own notes. The daemon removes the descriptor variable from its environment
+and marks the descriptor non-inheritable before starting engines. Daemon note
+calls use that channel while engine and child standard streams remain separate.
+The client screens the notes against the disclosure list. It withholds an entire
+note channel larger than 65536 bytes rather than exposing a truncated diagnostic.
+Unrecognized standard-stream output remains withheld. A text prefix does not make
+an ordinary child message a daemon note. Fixed result records from older startup
+checks retain their existing validation.
+
+Inference. This separates sources within the child process tree. It does not
+authenticate against another process running as the operator or protect against a
+compromised daemon. A descriptor setup failure refuses the check. Startup checks
+from older executables can still have ordinary notes withheld because they do not
+write the separate channel. Normal restart checks without displayed engine output
+retain their existing diagnostic behavior.

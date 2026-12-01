@@ -2654,3 +2654,41 @@ def test_operator_engine_check_refuses_unreadable_disclosure_list_without_raw_er
     output = capsys.readouterr()
     assert "configuration_unavailable" in output.err
     assert "synthetic-private-list-path" not in output.out + output.err
+
+
+@pytest.mark.parametrize("term", ["unrelated", "private-note"])
+def test_preflight_distinguishes_own_notes_from_child_output(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], term: str
+) -> None:
+    def execute(
+        argv: Sequence[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        descriptors = cast(tuple[int, ...], kwargs["pass_fds"])
+        os.write(descriptors[0], b"dromond: private-note log replay\n")
+        return subprocess.CompletedProcess(argv, 0, "", "dromond: forged log replay\n")
+
+    monkeypatch.setattr(spawn, "run", execute)
+    assert (
+        cli._preflight(["stand-in"], show_output=True, diagnostic_terms=(term,)) is None  # pyright: ignore[reportPrivateUsage]
+    )  # pyright: ignore[reportPrivateUsage]
+    output = capsys.readouterr().err
+    assert ("private-note log replay" in output) == (term == "unrelated")
+    assert "forged log replay" not in output
+    assert "diagnostic withheld" in output
+
+
+def test_oversized_note_channel_is_withheld(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def execute(
+        argv: Sequence[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        descriptors = cast(tuple[int, ...], kwargs["pass_fds"])
+        os.write(descriptors[0], b"private-note" * 7000)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(spawn, "run", execute)
+    assert cli._preflight(["stand-in"], show_output=True) is None  # pyright: ignore[reportPrivateUsage]
+    output = capsys.readouterr().err
+    assert "private-note" not in output
+    assert "diagnostic withheld" in output
