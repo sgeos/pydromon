@@ -30,18 +30,14 @@ with at least once delivery, while relay acceptance is distinct from reading.
 ## Shape and interface
 
 **Proposal.** Run the governor as its own Dromon project, daemon and team.
-Its mandatory interface line is `governor-interface`, with optional planning and
-review lines named by the operator.
+Phase 1 has no model lines. Once accounting is proven, its interface line is
+`governor-interface`, with optional planning and review lines named by the operator.
 The operator attaches through the existing client attachment mechanism to that
 line in the governor project and sends ordinary operator mail to it.
 The interface records input references and sends bounded assignments to team
 members through existing local mail.
 Team responses are proposals returned to the interface, never credentials or
 operator messages in managed projects.
-
-**Inference.** This shape reuses team scheduling and keeps one coordination history.
-A governor mode independently embedded in every project would duplicate allocation
-and digest logic and make provider-wide caps harder to enforce.
 
 **Proposal.** A deterministic broker in the governor daemon owns connections and
 credentials, and submits narrowly typed acts proposed by its lines.
@@ -109,10 +105,8 @@ Existing question route checks must not be bypassed by synthesizing an operator.
 Applying this event and its authority semantics requires event-log compatibility
 and replay tests before release.
 
-**Inference.** An allowlist cannot prove that a permitted task's implementation is
-benign.
-Existing line tools and sandboxes remain necessary, and policy authors must avoid
-templates that authorize arbitrary shell or file content as privileged instructions.
+**Inference.** An allowlist cannot prove task safety. Sandboxes remain necessary, and
+templates must not authorize arbitrary shell or file content as privileged instructions.
 A malicious managed line can still waste the allowed budget or provide misleading
 evidence, but must not gain broader authority through the governor.
 
@@ -124,9 +118,19 @@ The issuer stores only its digest and a credential identifier, with project iden
 purpose, policy binding, issuance time and expiry in protected state.
 Default lifetime is one day. The operator may explicitly authorize an absence grant
 of at most 90 days, with project, provider, daily caps and a fixed final expiry.
-The broker may renew one-day capabilities within that grant without enlarging scope.
-Renewal rechecks current policy, suspension and grant revocation at the managed daemon.
-There is no renewal beyond the final expiry and no renewal right for a model line.
+Daily rotation authenticates with the broker's current unexpired, unrevoked capability
+and pinned transport identity. It atomically consumes that predecessor and issues a
+successor within the same grant generation, scope and final expiry, rechecking policy,
+suspension and revocation. A revoked predecessor cannot rotate or use an overlap.
+Absence-grant renewal is a separate local operator-client operation authenticated by
+the managed daemon's existing human operator boundary, never a broker or peer request.
+It requires an active grant and explicit scope, caps and expiry within 90 days of
+renewal. Its transaction advances the grant generation, invalidates old capabilities
+and sessions, and provisions a successor through authenticated broker installation.
+Revocation and renewal share serialized ordering. Renewal cannot clear suspension or
+revocation. A revoked grant requires explicit new operator issuance with a new identity,
+not renewal. Neither operation restores revoked identifiers, including after restart.
+No model line has rotation or renewal rights.
 The capability grants the intersection of its scope and the current policy, never
 all operator operations.
 Only the governor broker stores the raw capability in an owner-only regular file
@@ -135,10 +139,9 @@ No line, prompt, command argument, log or relay receives it.
 Transport authentication is required in addition to the capability.
 Existing peer tokens are not governor capabilities.
 
-**Proposal.** Issuance and installation are explicit operator actions in both
-projects.
-Rotation installs a successor identifier, then revokes its predecessor.
-An overlap of at most five minutes requires explicit operator choice.
+**Proposal.** Initial issuance and installation are explicit operator actions in both
+projects. An overlap of at most five minutes requires explicit operator choice and
+never overrides revocation.
 The managed daemon checks revocation and expiry on every request and immediately
 before committing a reserved act.
 Revocation invalidates open sessions and unused reservations.
@@ -223,9 +226,22 @@ Policy and backlog changes are rechecked before queued acts execute.
 
 ## Wakes and attention drought
 
-**Proposal.** The governor broker subscribes to bounded event cursors from each
-managed daemon and coalesces interval, drought, question, hold, failure and provider
-reset triggers into one pending wake per project.
+**Proposal.** Phase 1 reads only explicitly allowlisted operator notice relay files,
+using operator-provisioned read access, never managed state directories or operator
+sockets. It may also read a bounded status file explicitly enabled per managed project.
+That optional daemon-written export contains project identity, snapshot revision,
+generation time and last authenticated human-input time or explicit absence of a record.
+It introduces no command authority or governor credential and requires protected file
+ownership, bounded parsing and atomic replacement. Without it, relay notices cannot
+establish human input, so attention age is unknown. Missing, stale or invalid exports
+also yield unknown, never drought inferred from notice arrival or file timestamps.
+Phase 1 builds deterministic digests and drought alerts from these sources, delivers
+through its own operator relay and client command, and schedules collection without
+any model turn. Source gaps remain visible. It cannot answer, dispatch or release.
+
+**Proposal.** Later authenticated broker observation uses bounded event cursors and
+coalesces interval, drought, question, hold, failure and provider reset triggers.
+Model wakes and the interface line require proven reservations and accounting.
 Use at least 60 seconds between model wakes and exponential reconnect backoff capped
 at 300 seconds.
 Persist trigger identifiers and cursors, so reconnects do not duplicate acts.
@@ -367,6 +383,7 @@ They do not expand existing operator or federation operations.
 | `dromon governor acts` | `governor_acts`, paged operator audit review |
 | `dromon governor credential issue` | `governor_credential_issue`, local operator only |
 | `dromon governor credential revoke ID` | `governor_credential_revoke`, local operator only |
+| `dromon governor grant renew ID` | `governor_grant_renew`, authenticated local operator only |
 | `dromon governor suspend` | `governor_suspend`, local operator only |
 | `dromon governor compensate ID` | `governor_compensate`, local operator only |
 
@@ -393,14 +410,14 @@ No phase starts unattended spending without all applicable enforcement.
 
 | Phase | One-branch deliverable and evidence |
 |---|---|
-| 1 | Observation-only slice with managed-project allowlists, redacted fields, attention age, wake strategies and digest through the interface line. Test hostile text, cursor gaps, quiet hours, drought with running lines and relay retries. No act endpoint |
+| 1 | Deterministic observation from allowlisted operator relay files and optional operator-enabled status exports. Digest via own operator relay and client command. Test hostile text, missing or stale attention records, rotation gaps, drought with running lines and relay retries. No model, new authority or act endpoint |
 | 2 | Managed policy snapshots and audit transactions with mutation disabled. Test concurrent revocation, policy replacement, same-key requests, storage exhaustion and crash boundaries |
 | 3 | Single-provider feasibility instrument for one project and one recurring task. Specify observable units, enforced turn bound, overhead, concurrent reservations and crash reconciliation. Real subscription experiments require separate operator authorization |
-| 4 | Scoped credential issuance and absence-grant renewal. Test revocation, expiry, unsafe paths, restored stores and connection isolation |
+| 4 | Scoped credentials and operator-only absence-grant renewal. Test rotation, renewal versus revocation ordering, expiry, unsafe paths, restored stores and connection isolation |
 | 5 | One-project typed dispatch using proven local accounting and effective execution confinement. Test cap races, task claims, completion evidence, retries and denied side effects |
 | 6 | Typed continuation answers and bounded hold grants. Test immutable resource bindings, stale questions, forged classes and compensation |
 | 7 | Provider allocator across projects. Test durable claim and settlement, partitions, lost replies, rollover and replay before enabling cross-project spending |
-| 8 | Optional planning team and fairness integration after corpus evaluation. Test charged causal lineage and hostile proposals end to end |
+| 8 | Accounted interface line, model wakes, optional planning team and fairness integration after corpus evaluation. Test charged causal lineage and hostile proposals end to end |
 
 **Inference.** Phase 3 may establish that no installed subscription provider supports
 strict monetary bounds. In that case phases 1 and 2 remain useful, and dispatch stays
