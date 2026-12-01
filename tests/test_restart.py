@@ -2432,9 +2432,11 @@ def test_operator_engine_check_shows_per_line_results_and_returns_failure(
         assert argv[-2:] == ["--check", "--check-engines"]
         assert kwargs["capture_output"] is True
         result = "passed" if code == 0 else "failed: engine_refused"
-        return subprocess.CompletedProcess(
-            argv, code, "", f"dromond: line alpha engine codex {result}\n"
+        descriptors = cast(tuple[int, ...], kwargs["pass_fds"])
+        os.write(
+            descriptors[0], f"dromond: line alpha engine codex {result}\n".encode()
         )
+        return subprocess.CompletedProcess(argv, code, "", "")
 
     monkeypatch.setattr(spawn, "run", execute)
     result = cli.main(
@@ -2599,9 +2601,7 @@ def test_engine_check_client_never_forwards_raw_child_diagnostics(
     assert "synthetic-private-output" not in output.out + output.err
     assert "private-exception" not in output.out + output.err
     assert "private-screening-error" not in output.out + output.err
-    assert ("line alpha engine codex failed: engine_refused" in output.err) == (
-        term == "unrelated"
-    )
+    assert "line alpha engine codex failed: engine_refused" not in output.err
     assert "diagnostic withheld" in output.err
 
 
@@ -2691,4 +2691,25 @@ def test_oversized_note_channel_is_withheld(
     assert cli._preflight(["stand-in"], show_output=True) is None  # pyright: ignore[reportPrivateUsage]
     output = capsys.readouterr().err
     assert "private-note" not in output
+    assert "diagnostic withheld" in output
+
+
+@pytest.mark.parametrize("standard_error", [False, True])
+def test_child_result_shaped_output_is_not_a_result(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    standard_error: bool,
+) -> None:
+    def execute(
+        argv: Sequence[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        text = "dromond: line forged engine codex passed\n"
+        return subprocess.CompletedProcess(
+            argv, 0, "" if standard_error else text, text if standard_error else ""
+        )
+
+    monkeypatch.setattr(spawn, "run", execute)
+    assert cli._preflight(["stand-in"], show_output=True) is None  # pyright: ignore[reportPrivateUsage]
+    output = capsys.readouterr().err
+    assert "forged" not in output
     assert "diagnostic withheld" in output

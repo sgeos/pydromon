@@ -10,10 +10,41 @@ import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import TextIO
+from dataclasses import dataclass, field
+from threading import Lock
+from typing import BinaryIO
 
 VARIABLE = "DROMON_CHECK_NOTES_FD"
-STREAM: ContextVar[TextIO | None] = ContextVar("check_notes", default=None)
+LIMIT = 65536
+OVERSIZED = b"dromond: engine check diagnostic withheld, notes oversized\n"
+
+
+@dataclass
+class _Sink:
+    stream: BinaryIO
+    used: int = 0
+    oversized: bool = False
+    lock: Lock = field(default_factory=Lock)
+
+    def write(self, text: str) -> None:
+        with self.lock:
+            if self.oversized:
+                return
+            # Bound encoding allocation too. UTF-8 needs at most four bytes per
+            # character. A character count above the byte budget cannot fit.
+            record = (text + "\n").encode("utf-8") if len(text) < LIMIT else None
+            if record is None or len(record) > LIMIT - self.used:
+                self.oversized = True
+                self.stream.seek(0)
+                self.stream.truncate(0)
+                self.stream.write(OVERSIZED)
+            else:
+                self.stream.write(record)
+                self.used += len(record)
+            self.stream.flush()
+
+
+STREAM: ContextVar[_Sink | None] = ContextVar("check_notes", default=None)
 
 
 @contextmanager
@@ -24,8 +55,8 @@ def channel() -> Generator[None]:
         return
     descriptor = int(value)
     os.set_inheritable(descriptor, False)
-    with os.fdopen(os.dup(descriptor), "w", encoding="utf-8") as stream:
-        token = STREAM.set(stream)
+    with os.fdopen(os.dup(descriptor), "wb") as stream:
+        token = STREAM.set(_Sink(stream))
         try:
             yield
         finally:
@@ -34,4 +65,7 @@ def channel() -> Generator[None]:
 
 def note(text: str) -> None:
     stream = STREAM.get()
-    print(text, file=sys.stderr if stream is None else stream, flush=True)
+    if stream is None:
+        print(text, file=sys.stderr, flush=True)
+    else:
+        stream.write(text)

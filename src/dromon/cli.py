@@ -655,25 +655,10 @@ def _preflight_run(
                 file=sys.stderr,
             )
     if show_output:
-        # Treat child output as untrusted too, including output from older daemon
-        # versions. Only fixed result records cross this diagnostic boundary.
-        pattern = (
-            r"dromond: line [A-Za-z0-9_-]+ engine [a-z0-9-]+ "
-            r"(?:passed|failed: (?:startup_timeout|engine_refused|"
-            r"engine_io_failed|engine_start_failed)|not checkable: "
-            r"no no-prompt startup check; skipped without refusing restart)"
-            r"|dromond: line [A-Za-z0-9_-]+ skipped because it is "
-            r"(?:retired|hibernated)"
-        )
-        for line in ((done.stdout or "") + "\n" + (done.stderr or "")).splitlines():
-            if not line.strip():
-                continue
-            if re.fullmatch(pattern, line) and _engine_check_safe(
-                line, diagnostic_terms
-            ):
-                print(line, file=sys.stderr)
-            else:
-                print("dromond: engine check diagnostic withheld", file=sys.stderr)
+        # Results and ordinary notes come exclusively from the descriptor.
+        # Standard streams cannot establish authorship, even with a known prefix.
+        if (done.stdout or "").strip() or (done.stderr or "").strip():
+            print("dromond: engine check diagnostic withheld", file=sys.stderr)
         return (
             None
             if done.returncode == 0

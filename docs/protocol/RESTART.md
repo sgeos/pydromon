@@ -388,11 +388,15 @@ Fact. Engine checks give the checking daemon an inherited anonymous file descrip
 for its own notes. The daemon removes the descriptor variable from its environment
 and marks the descriptor non-inheritable before starting engines. Daemon note
 calls use that channel while engine and child standard streams remain separate.
-The client screens the notes against the disclosure list. It withholds an entire
-note channel larger than 65536 bytes rather than exposing a truncated diagnostic.
+The client screens the notes against the disclosure list. The daemon writer
+limits the channel to 65536 bytes, including newlines and UTF-8 encoding. If a
+note would exceed the budget, it replaces the accumulated content with a fixed
+oversized marker and ignores later notes. Writes share a lock so concurrent notes
+cannot bypass the budget. The client also rejects oversized channels defensively
+rather than exposing a truncated diagnostic.
 Unrecognized standard-stream output remains withheld. A text prefix does not make
-an ordinary child message a daemon note. Fixed result records from older startup
-checks retain their existing validation.
+an ordinary child message a daemon note. Results come only from the descriptor. Result-shaped child output is withheld
+even when its text matches an older startup result.
 
 Inference. This separates sources within the child process tree. It does not
 authenticate against another process running as the operator or protect against a

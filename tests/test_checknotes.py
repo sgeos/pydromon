@@ -67,3 +67,53 @@ def test_preflight_descriptor_survives_only_the_explicit_start() -> None:
         assert child.stdout == child.stderr == b""
         output.seek(0)
         assert output.read() == b"own replay\n"
+
+
+@pytest.mark.parametrize("text", ["a" * 65536, "\u00e9" * 40000], ids=["ascii", "utf8"])
+def test_oversized_writer_stops_at_limit(
+    monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
+    with tempfile.TemporaryFile() as output:
+        monkeypatch.setenv(checknotes.VARIABLE, str(output.fileno()))
+        with checknotes.channel():
+            checknotes.note(text)
+            assert os.fstat(output.fileno()).st_size <= 65536
+            checknotes.note("must not follow oversized marker")
+        output.seek(0)
+        content = output.read()
+        assert b"notes oversized" in content
+        assert b"must not follow" not in content
+
+
+def test_exact_writer_budget_and_multiple_notes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with tempfile.TemporaryFile() as output:
+        monkeypatch.setenv(checknotes.VARIABLE, str(output.fileno()))
+        with checknotes.channel():
+            checknotes.note("a" * 65534)
+            checknotes.note("")
+            assert os.fstat(output.fileno()).st_size == 65536
+            checknotes.note("overflow")
+        output.seek(0)
+        assert b"notes oversized" in output.read()
+
+
+def test_concurrent_notes_share_the_byte_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    with tempfile.TemporaryFile() as output:
+        monkeypatch.setenv(checknotes.VARIABLE, str(output.fileno()))
+        with checknotes.channel(), ThreadPoolExecutor(max_workers=4) as workers:
+            tasks = [
+                workers.submit(copy_context().run, checknotes.note, "a" * 2000)
+                for _ in range(40)
+            ]
+            for task in tasks:
+                task.result(timeout=10)
+            assert os.fstat(output.fileno()).st_size <= 65536
+        output.seek(0)
+        assert output.read() == checknotes.OVERSIZED
