@@ -7,6 +7,11 @@
 
 ## Purpose
 
+**Fact.** The optional `[governor_status_export]` table enables the managed-side
+observation file described in [GOVERNOR_STATUS.md](GOVERNOR_STATUS.md). It requires
+only `project` and `path`. Absence disables export. Changes require a restart.
+It grants no governor connection or command authority.
+
 A project declares its session lines, their engines and tools, its conversation limits
 and its wake policy in `.dromon/dromon.toml`. The daemon reads the file when it starts.
 `dromon config` validates the file without a daemon and prints a summary. By the
