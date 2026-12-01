@@ -664,6 +664,26 @@ def harness_notes(log: EventLog, line_id: str) -> list[str]:
     ]
 
 
+def test_a_cancelled_run_check_does_not_restart_during_loop_shutdown(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with EventLog(project / "events.sqlite") as log:
+        scheduler = scheduler_on(log, project)
+        restarted: list[bool] = []
+        monkeypatch.setattr(scheduler, "check_runs", lambda: restarted.append(True))
+
+        async def scenario() -> None:
+            task = asyncio.create_task(asyncio.sleep(60))
+            scheduler._run_recheck = True  # pyright: ignore[reportPrivateUsage]
+            task.add_done_callback(scheduler._after_run_check)  # pyright: ignore[reportPrivateUsage]
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            assert not restarted
+            assert not scheduler._run_recheck  # pyright: ignore[reportPrivateUsage]
+
+        asyncio.run(scenario())
+
+
 def test_a_restart_reconciles_a_run_that_ended_while_the_daemon_was_down(
     project: Path,
 ) -> None:

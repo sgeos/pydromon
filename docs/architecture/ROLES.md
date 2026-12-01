@@ -445,6 +445,21 @@ before that date was a note from the owner's own address. It is not priority mai
 in flight is not cut short. With no usable seat the owner is not asked, and the
 statement's output says so. A threshold of 0 never asks.
 
+Budget requests lapse when their observed reset passes or the current budget is
+no longer known to be below the threshold. Before delivery and after budget
+observations, the daemon acknowledges superseded harness requests and sends a
+withdrawal notice. These existing mail events preserve withdrawal across restart.
+Old requests are recognized only by the harness sender and its fixed role prefix.
+An arbitrary line message cannot withdraw another request through this mechanism.
+
+The relinquishment tool accepts `cause` as `budget` or `voluntary`, with
+`voluntary` as the default for compatibility. A budget request instructs the owner
+to use `budget`. The daemon rechecks the current observation both at the tool call
+and at deferred settlement. An unknown or expired budget refuses that handoff with
+a reason. Voluntary handoffs retain their existing behavior. This explicit cause
+does not infer intent from free text in a handoff note. A caller that omits the
+budget cause still requests a voluntary transfer.
+
 **An owner that does not hand over.** If the owner has not relinquished within the
 role's `handoff_seconds` of the request, an hour unless the role declares otherwise, the
 operator is asked whether to recover the role instead. **Not yet built.** The request

@@ -44,7 +44,7 @@ from dromon.roles import (
     plan_failover,
     seat_order,
 )
-from dromon.scheduler import RECOVERY_CHECKLIST, LineSpec, Scheduler
+from dromon.scheduler import RECOVERY_CHECKLIST, LineSpec, LineToolRefused, Scheduler
 
 HAIKU = "claude-haiku-5-5"
 LUNA = "gpt-6-luna"
@@ -427,16 +427,74 @@ def test_a_low_budget_asks_the_owner_to_prepare_a_handoff(world: World) -> None:
     assert world.owner() == "alpha"
 
 
+@pytest.mark.parametrize("reset", [False, True])
+def test_a_stale_budget_request_is_withdrawn_and_cannot_move_the_role(
+    world: World, reset: bool
+) -> None:
+    world.scheduler.state_budget(
+        CLAUDE, 9, format_due(world.now + timedelta(seconds=60)), ""
+    )
+    request = next(
+        key
+        for key, message in world.log.state.messages.items()
+        if message.sender == HARNESS and message.recipient == LineAddress("alpha")
+    )
+    if reset:
+        world.now += timedelta(seconds=61)
+        world.scheduler._expire_budget_requests()  # pyright: ignore[reportPrivateUsage]
+    else:
+        world.state_budget(CLAUDE, 50)
+    message = world.log.state.messages[request]
+    assert message.acknowledged and message.delivered
+    assert any(
+        "withdrew budget handoff request" in text
+        for text in world.mail(HARNESS, "alpha")
+    )
+    with pytest.raises(LineToolRefused, match="lapsed"):
+        world.scheduler.relinquish_ownership("alpha", "done", "beta", None, "budget")
+    assert world.owner() == "alpha"
+    world.scheduler.relinquish_ownership("alpha", "voluntary", "beta", None)
+    assert world.owner() == "beta"
+
+
 def test_an_operator_budget_asks_only_on_threshold_crossings(world: World) -> None:
     world.state_budget(CLAUDE, 9)
     assert len(world.mail(HARNESS, "alpha")) == 1
     world.state_budget(CLAUDE, 8)
     world.state_budget(CLAUDE, 10)
     world.state_budget(CLAUDE, 11)
-    assert len(world.mail(HARNESS, "alpha")) == 1
+    assert len(world.mail(HARNESS, "alpha")) == 2  # Request and withdrawal.
 
     world.state_budget(CLAUDE, 9)
-    assert len(world.mail(HARNESS, "alpha")) == 2
+    assert len(world.mail(HARNESS, "alpha")) == 3
+
+
+def test_a_budget_handoff_is_rechecked_when_its_turn_ends(world: World) -> None:
+    world.state_budget(CLAUDE, 9)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(asyncio.sleep(60))
+        world.scheduler._running["alpha"] = task  # pyright: ignore[reportPrivateUsage]
+        try:
+            _, waits = world.scheduler.relinquish_ownership(
+                "alpha", "budget handoff", "beta", None, "budget"
+            )
+            assert waits
+            world.state_budget(CLAUDE, 50)
+            world.scheduler._settle_relinquish("alpha")  # pyright: ignore[reportPrivateUsage]
+            assert world.owner() == "alpha"
+            assert any(
+                "lapsed" in message.body
+                for message in world.log.state.messages.values()
+                if message.sender == HARNESS
+                and isinstance(message.recipient, OperatorAddress)
+            )
+        finally:
+            world.scheduler._running.pop("alpha")  # pyright: ignore[reportPrivateUsage]
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(scenario())
 
 
 def test_a_low_budget_with_no_usable_seat_asks_nothing(world: World) -> None:
@@ -680,10 +738,10 @@ def test_handoff_notice_is_once_per_crossing_below_threshold(world: World) -> No
     world.scheduler.engine_budget_reported("alpha", 8, reset, "eight", "five_hour")
     world.scheduler.engine_budget_reported("alpha", 10, reset, "ten", "five_hour")
     world.scheduler.engine_budget_reported("alpha", 11, reset, "eleven", "five_hour")
-    assert len(world.mail(HARNESS, "alpha")) == 1
+    assert len(world.mail(HARNESS, "alpha")) == 2  # Request and withdrawal.
 
     world.scheduler.engine_budget_reported("alpha", 9, reset, "nine again", "five_hour")
-    assert len(world.mail(HARNESS, "alpha")) == 2
+    assert len(world.mail(HARNESS, "alpha")) == 3
 
 
 def test_an_owner_out_of_credit_between_turns_fails_over_at_once(

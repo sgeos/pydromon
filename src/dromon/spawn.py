@@ -2239,6 +2239,10 @@ class BoundedProcess:
                 lambda: protocol, self._popen.stdin
             )
             self.stdin = asyncio.StreamWriter(transport, protocol, None, loop)
+            # The wait thread can report exit while connect_write_pipe awaits.
+            # In that order _set saw no writer, so connection setup owns its close.
+            if self._code is not None:
+                self.stdin.close()
         if self._popen.stdout is not None:
             self.stdout = await self._reader(self._popen.stdout, limit)
         if self._popen.stderr is not None:
