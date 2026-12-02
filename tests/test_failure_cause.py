@@ -631,7 +631,7 @@ def test_literal_credential_crossing_reason_cut_is_masked(world: World) -> None:
     ],
 )
 def test_reported_reason_reaches_end_status_and_hold(
-    world: World, reason: str, expected: str | None
+    world: World, reason: str, expected: str | None, capsys: pytest.CaptureFixture[str]
 ) -> None:
     world.reason = reason
     world.failure_class = "provider_safety_refusal"
@@ -646,9 +646,13 @@ def test_reported_reason_reaches_end_status_and_hold(
     line = world.log.state.lines["alpha"]
     assert line.held_by is not None
     question = world.log.state.messages[line.held_by]
+    diagnostic_log = capsys.readouterr().err
+    assert "provider_safety_refusal" in diagnostic_log
+    assert "provider_safety_refusal" in question.body
+    assert "Untrusted engine diagnostic" not in question.body
     if expected:
-        assert expected in question.body
-        assert "Untrusted engine diagnostic" in question.body
+        assert expected not in question.body
+        assert expected not in diagnostic_log
 
 
 def test_reported_reason_screen_fails_closed(

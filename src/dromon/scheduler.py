@@ -15695,8 +15695,11 @@ class Scheduler:
         line = self._state().lines.get(line_id)
         if line is None or line.held_by is not None:
             return
-        if line.last_closing_reason:
-            ending += f". Untrusted engine diagnostic {line.last_closing_reason}"
+        # Hold questions reach operator relays. Only fixed identifiers cross
+        # that boundary, never the diagnostic retained in status and the log event.
+        ending = "failed: " + failure_text(
+            (line.last_failure or FailureCause.UNKNOWN, line.last_failure_class)
+        )
         cut = (
             ending
             if len(ending) <= MAX_FAILURE_TEXT

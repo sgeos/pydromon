@@ -834,8 +834,10 @@ credentials are also scrubbed before normalisation. Pattern masking permits
 whitespace around a credential assignment separator. An arbitrary unknown secret
 cannot be guaranteed masked. A screening
 error withholds the diagnostic. Messages above 65536 characters are withheld whole.
-The existing closing_reason field stores at most 240 characters. Status and failure
-hold questions label this text as an untrusted engine diagnostic. Text is evidence
+The existing closing_reason field stores at most 240 characters. Status labels
+this text as an untrusted engine diagnostic. Failure hold questions and daemon
+log lines include only the fixed failure cause and class, because hold questions
+reach operator relays. They never quote the diagnostic. Text is evidence
 of what the provider stated and does not establish the cause independently.
 
 Known code and type identifiers select fixed classes. The content_filter,
