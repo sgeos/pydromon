@@ -52,6 +52,8 @@ class Operation(StrEnum):
     """Operator only. Reads account metadata without a thread or model request."""
     PING = "ping"
     STATUS = "status"
+    GOVERNOR_STATUS = "governor_status"
+    GOVERNOR_DIGEST = "governor_digest"
     STOP = "stop"
     CREATE_LINE = "create_line"
     CONFIGURE_LINE = "configure_line"
