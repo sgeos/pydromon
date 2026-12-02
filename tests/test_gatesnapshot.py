@@ -554,10 +554,74 @@ def test_temporary_directory_rejects_link(tmp_path: Path) -> None:
     target.mkdir()
     temporary.symlink_to(target, target_is_directory=True)
     try:
-        from dromon import commitruns
-
-        with pytest.raises(commitruns.CommitRefused):
+        with pytest.raises(OSError):
             gatesnapshot.temporary_directory(tmp_path)
     finally:
         temporary.unlink()
         shutil.rmtree(target)
+
+
+@pytest.mark.parametrize("self_target", [False, True])
+def test_temporary_cleanup_never_interprets_nested_markers(
+    tmp_path: Path, self_target: bool
+) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    temporary = gatesnapshot.temporary_directory(first)
+    victim = gatesnapshot.temporary_directory(second)
+    try:
+        target = first if self_target else second
+        (temporary / "gate-tmp").write_bytes((target / "gate-tmp").read_bytes())
+        gatesnapshot.remove_temporary(first)
+        assert not temporary.exists()
+        assert victim.is_dir()
+    finally:
+        gatesnapshot.remove_temporary(second)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_temporary_reuse_refuses_missing_or_replaced_directory(
+    tmp_path: Path, replace: bool
+) -> None:
+    import shutil
+
+    temporary = gatesnapshot.temporary_directory(tmp_path)
+    original = temporary.with_name(temporary.name + "-original")
+    temporary.rename(original)
+    if replace:
+        temporary.mkdir(mode=0o700)
+    try:
+        with pytest.raises((OSError, gatesnapshot.SnapshotRefused)):
+            gatesnapshot.temporary_directory(tmp_path)
+        with pytest.raises((OSError, gatesnapshot.SnapshotRefused)):
+            gatesnapshot.remove_temporary(tmp_path)
+        assert temporary.exists() == replace
+    finally:
+        if replace:
+            shutil.rmtree(temporary)
+        original.rename(temporary)
+        gatesnapshot.remove_temporary(tmp_path)
+
+
+def test_temporary_name_is_recorded_before_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    mkdir = os.mkdir
+
+    def interrupt(
+        path: object, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> None:
+        del path, mode, dir_fd
+        assert (tmp_path / "gate-tmp").read_text().startswith("dg-")
+        raise OSError("interrupted before directory creation")
+
+    monkeypatch.setattr(os, "mkdir", interrupt)
+    with pytest.raises(OSError, match="interrupted"):
+        gatesnapshot.temporary_directory(tmp_path)
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    with pytest.raises(gatesnapshot.SnapshotRefused, match="incomplete"):
+        gatesnapshot.temporary_directory(tmp_path)

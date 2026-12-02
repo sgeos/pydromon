@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 import os
 import stat
 import time
-import tempfile
+import secrets
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -159,52 +159,97 @@ def prepare(
         raise
 
 
-def temporary_directory(parent: Path) -> Path:
-    """Use a short private directory even when the snapshot lives deep in HOME.
-
-    The private checkout keeps only its unpredictable basename for recovery.
-    The command has the daemon user's authority, as with the checkout itself.
-    """
-    from dromon import commitruns
-
-    marker = parent / "gate-tmp"
-    try:
-        descriptor = os.open(marker, FLAGS | os.O_NONBLOCK)
-    except FileNotFoundError:
-        created = Path(tempfile.mkdtemp(prefix="dg-", dir="/tmp"))  # noqa: S108
-        try:
-            with marker.open("x") as output:
-                output.write(created.name)
-        except BaseException:
-            shutil.rmtree(created)
-            raise
-        return created
+def _temporary_record(parent: Path) -> tuple[str, int, int]:
+    descriptor = os.open(parent / "gate-tmp", FLAGS | os.O_NONBLOCK)
     with os.fdopen(descriptor) as source:
         info = os.fstat(source.fileno())
         if (
             not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.getuid()
-            or info.st_size > 63
+            or info.st_size > 128
         ):
             raise SnapshotRefused("gate temporary directory record is invalid")
-        name = source.read(64)
-    if re.fullmatch(r"dg-[a-z0-9_]{8}", name) is None:
-        raise SnapshotRefused("gate temporary directory name is invalid")
-    temporary = Path("/tmp") / name  # noqa: S108
-    commitruns._private_base(temporary)  # pyright: ignore[reportPrivateUsage]
-    return temporary
+        fields = source.read(129).splitlines()
+    if len(fields) != 3 or re.fullmatch(r"dg-[a-f0-9]{16}", fields[0]) is None:
+        raise SnapshotRefused(
+            "gate temporary directory record is incomplete or invalid"
+        )
+    if any(not field.isascii() or not field.isdecimal() for field in fields[1:]):
+        raise SnapshotRefused("gate temporary directory identity is invalid")
+    return fields[0], int(fields[1]), int(fields[2])
+
+
+def _open_temporary(name: str, device: int, inode: int) -> int:
+    descriptor = os.open(Path("/tmp") / name, FLAGS | os.O_DIRECTORY)  # noqa: S108
+    found = os.fstat(descriptor)
+    if (
+        (found.st_dev, found.st_ino) != (device, inode)
+        or found.st_uid != os.getuid()
+        or found.st_mode & 0o077
+    ):
+        os.close(descriptor)
+        raise SnapshotRefused("gate temporary directory identity or ownership changed")
+    return descriptor
+
+
+def temporary_directory(parent: Path) -> Path:
+    """Record a random basename before creation, then its descriptor identity.
+
+    A crash during creation leaves a named, incomplete record for recovery, which
+    is refused rather than adopting a directory without a recorded identity.
+    """
+    marker = parent / "gate-tmp"
+    try:
+        name, device, inode = _temporary_record(parent)
+    except FileNotFoundError:
+        name = "dg-" + secrets.token_hex(8)
+        # Exclusive creation publishes the name before any external directory.
+        with marker.open("x") as output:
+            output.write(name + "\n")
+            output.flush()
+            os.fsync(output.fileno())
+        temporary = Path("/tmp") / name  # noqa: S108
+        os.mkdir(temporary, 0o700)
+        descriptor = os.open(temporary, FLAGS | os.O_DIRECTORY)
+        try:
+            found = os.fstat(descriptor)
+            device, inode = found.st_dev, found.st_ino
+            pending = parent / "gate-tmp-new"
+            with pending.open("x") as output:
+                output.write(f"{name}\n{device}\n{inode}\n")
+                output.flush()
+                os.fsync(output.fileno())
+            pending.replace(marker)
+        finally:
+            os.close(descriptor)
+    descriptor = _open_temporary(name, device, inode)
+    os.close(descriptor)
+    return Path("/tmp") / name  # noqa: S108
 
 
 def remove_temporary(parent: Path) -> None:
-    """Remove only the checked private directory recorded by this checkout."""
-    marker = parent / "gate-tmp"
-    if not os.path.lexists(marker):
+    """Read markers only in checkout metadata, never in the writable temp tree."""
+    try:
+        name, device, inode = _temporary_record(parent)
+    except FileNotFoundError:
         return
-    temporary = temporary_directory(parent)
-    from dromon import commitruns
-
-    commitruns._remove_entry(temporary.parent.resolve(), temporary.name)  # pyright: ignore[reportPrivateUsage]
-    marker.unlink()
+    descriptor = _open_temporary(name, device, inode)
+    try:
+        # Work through the checked directory descriptor. Never interpret a
+        # gate-tmp file here, even if the command wrote one naming another run.
+        with os.scandir(descriptor) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    shutil.rmtree(entry.name, dir_fd=descriptor)
+                else:
+                    os.unlink(entry.name, dir_fd=descriptor)
+        found = os.stat(Path("/tmp") / name, follow_symlinks=False)  # noqa: S108
+        if (found.st_dev, found.st_ino) != (device, inode):
+            raise SnapshotRefused("gate temporary directory changed during removal")
+        os.rmdir(Path("/tmp") / name)  # noqa: S108
+    finally:
+        os.close(descriptor)
+    (parent / "gate-tmp").unlink()
 
 
 def environment(
