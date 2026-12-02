@@ -434,7 +434,10 @@ class FileRelay:
     The file is created readable and writable by its owner alone, and it is refused,
     and the notice left pending, when it is outside a protected state or runtime
     directory, is a symbolic link, is not a regular file, belongs to another user or
-    is open to group or others. **Fact.** The file grows without bound. Truncating it
+    is open to group or others, or its opened descriptor has multiple hard links.
+    This rejects pre-existing aliases. It does not defend against a concurrent
+    actor with write access to the protected directory.
+    **Fact.** The file grows without bound. Truncating it
     is the operator's, and ``tail -F`` follows a truncated file.
 
     Porting note. ``O_NOFOLLOW``, ``geteuid`` and permission bits are POSIX."""
@@ -472,6 +475,8 @@ class FileRelay:
             raise RelayError(f"the notice file could not be opened: {error}") from error
         try:
             found = os.fstat(descriptor)
+            if found.st_nlink > 1:
+                raise RelayError("the output file has multiple links")
             if not stat.S_ISREG(found.st_mode):
                 raise RelayError("the notice file is not a regular file")
             if found.st_uid != os.geteuid():

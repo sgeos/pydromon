@@ -1070,3 +1070,34 @@ def test_persistent_partial_record_is_reported_then_recovers(config: g.Config) -
     assert relay(collector.rows["alpha"])["cursor"] == len(complete + tail)
     assert relay(collector.rows["alpha"])["reason"] != "partial_record"
     assert collector.cursors["alpha"].partial_passes == 0
+
+
+def test_governor_digest_refuses_hardlinked_outbound_relay(
+    config: g.Config, tmp_path: Path
+) -> None:
+    paths = ProjectPaths(tmp_path, tmp_path, tmp_path)
+    with EventLog(paths.event_log) as log:
+        log.append(OperatorRegistered("ana"))
+        daemon = Daemon(
+            paths,
+            log,
+            STAMP,
+            held_scheduler(log),
+            project=ProjectConfig(governor=config),
+        )
+        assert daemon.governor_collector is not None
+        daemon.governor_collector.collect(NOW, 0)
+        daemon.publish_governor(NOW)
+        key = daemon.governor_pending
+        assert key is not None
+        protected = tmp_path / "protected"
+        protected.mkdir(mode=0o700)
+        outside = tmp_path / "outside"
+        outside.write_bytes(b"sentinel")
+        outside.chmod(0o600)
+        destination = protected / "own.jsonl"
+        os.link(outside, destination)
+        report = forward_pending(log, {"ana": FileRelay(destination, (protected,))})
+        assert len(report.failed) == 1
+        assert not log.state.messages[key].delivered
+        assert outside.read_bytes() == b"sentinel"

@@ -409,3 +409,18 @@ def test_export_failure_is_reported_without_stopping_daemon(
             "error": "write_failed",
         }
         assert not config(paths).path.exists()
+
+
+def test_export_refuses_valid_snapshot_with_outside_hardlink(
+    paths: ProjectPaths,
+) -> None:
+    export = config(paths)
+    outside = paths.root / "outside.json"
+    previous = gs.snapshot(export, 1, NOW, None)
+    outside.write_bytes(previous)
+    outside.chmod(0o600)
+    os.link(outside, export.path)
+    with pytest.raises(OSError, match="^the output file has multiple links$"):
+        gs.write_export(export, paths, gs.snapshot(export, 2, LATER, NOW))
+    assert export.path.read_bytes() == previous
+    assert outside.read_bytes() == previous

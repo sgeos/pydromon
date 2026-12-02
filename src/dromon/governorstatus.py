@@ -86,6 +86,8 @@ def snapshot(
 
 
 def _private(info: os.stat_result, *, directory: bool) -> None:
+    if not directory and info.st_nlink > 1:
+        raise OSError("the output file has multiple links")
     expected = stat.S_ISDIR if directory else stat.S_ISREG
     if (
         not expected(info.st_mode)

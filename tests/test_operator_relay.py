@@ -1249,3 +1249,17 @@ def test_status_names_each_failing_notice_and_is_quiet_without_relays() -> None:
         "  m-1 for @ana, attempt 3, again in 20.0s:"
         " the relay command timed out after 30.0s",
     ]
+
+
+def test_file_relay_refuses_existing_hardlink_alias(tmp_path: Path) -> None:
+    protected = tmp_path / "protected"
+    protected.mkdir(mode=0o700)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"sentinel")
+    outside.chmod(0o600)
+    destination = protected / "notice.jsonl"
+    os.link(outside, destination)
+    with pytest.raises(RelayError, match="^the output file has multiple links$"):
+        FileRelay(destination, [protected]).forward(notice())
+    assert outside.read_bytes() == b"sentinel"
+    assert destination.read_bytes() == b"sentinel"
