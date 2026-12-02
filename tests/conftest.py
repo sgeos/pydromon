@@ -364,6 +364,7 @@ SCENARIO: tuple[Event, ...] = (
         "",
         AT,
         coverage=(("passed", 7314), ("skipped", 2), ("deselected", 10)),
+        snapshot_integrity="unchanged",
     ),
     RunStarted(
         "r-2",

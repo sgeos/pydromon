@@ -2615,6 +2615,13 @@ def _receipt_details(view: dict[str, object]) -> list[str]:
     digest of it, who admitted the run while the status deferred runs, and the counts of
     the output's final line, which are the output's own claim."""
     details: list[str] = []
+    if view.get("snapshot") is not None:
+        integrity = view.get("snapshot_integrity") or "unknown"
+        details.append(f"snapshot integrity: {integrity}")
+        if view.get("covers_snapshot") is not True:
+            details.append("starting snapshot coverage is not established")
+    if view.get("snapshot") is not None and view.get("failed") is True:
+        details.append("gate result: failed")
     if view.get("environment_names") is not None:
         details.append(f"environment names: {view['environment_names']}")
     if view.get("snapshot_digest") is not None:

@@ -102,13 +102,15 @@ def test_time_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("integrity", ["unchanged", "changed", "unverifiable"])
 def test_scheduler_runs_the_start_time_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool, integrity: str
 ) -> None:
     import asyncio
     import sys
 
     from dromon.model import RunStarted
+    from dromon import runs
     from test_queue_same_tree import project
     from test_queued_runs import Rig
 
@@ -149,17 +151,44 @@ def test_scheduler_runs_the_start_time_snapshot(
         assert "PYTEST_ADDOPTS" not in started.environment_names
         (source / "new").write_text("later input")
         assert (Path(started.snapshot) / "new").read_text() == "start input"
-        if queued:
+        if integrity != "unchanged":
             child = rig.scheduler._run_children[started.run_id]  # pyright: ignore[reportPrivateUsage]
             child.wait(timeout=20)
-            (Path(started.snapshot) / "new").write_text("modified after command")
+            if integrity == "changed":
+                (Path(started.snapshot) / "new").write_text("modified after command")
+            else:
+                (Path(started.snapshot) / "unreadable").symlink_to("new")
         rig.finish(started.run_id)
         assert "start input" in (source / started.output_file).read_text()
         assert rig.log.state.runs[started.run_id].ended is not None
         ended = rig.log.state.runs[started.run_id].ended
         assert ended is not None
-        expected = "changed" if queued else "unchanged"
-        assert f"inputs at run end were {expected}" in ended.note
+        assert f"inputs at run end were {integrity}" in ended.note
+        assert ended.exit_code == 0
+        assert ended.snapshot_integrity == integrity
+        run = rig.log.state.runs[started.run_id]
+        assert runs.failed(run) is (integrity != "unchanged")
+        from dromon import cli
+        from dromon import scheduler as scheduler_module
+
+        view = scheduler_module._run_view(  # pyright: ignore[reportPrivateUsage]
+            run, ("line", "alpha"), (), None
+        )
+        assert view["failed"] is (integrity != "unchanged")
+        assert view["covers_snapshot"] is (integrity == "unchanged")
+        details = cli._receipt_details(view)  # pyright: ignore[reportPrivateUsage]
+        if integrity != "unchanged":
+            assert "gate result: failed" in details
+            assert "starting snapshot coverage is not established" in details
+        shown = rig.scheduler.run_status(
+            "alpha", tree_now=started.tree, content_now=started.content
+        )
+        if integrity != "unchanged":
+            assert (
+                "does not establish coverage of its starting snapshot digest" in shown
+            )
+            assert "covers the tree now" not in shown
+            assert "gate verification failed" in shown
         if queued:
             history = rig.log.state.queue_ends
             assert next(iter(history.values())).run_id == started.run_id
@@ -261,3 +290,23 @@ def test_hostile_environment_cannot_deselect_tests(
         timeout=30,
     )
     assert "1 passed" in result.stdout
+
+
+@pytest.mark.parametrize("integrity", ["changed", "unverifiable", None])
+def test_invalid_snapshot_cannot_correct_a_failed_gate(integrity: str | None) -> None:
+    from dataclasses import replace
+
+    from dromon import runs
+    from dromon.model import Run
+    from test_runs import a_run
+    from dromon.model import RunStatus
+
+    failed = a_run("r-failed", RunStatus.EXITED, 1)
+    candidate = a_run("r-candidate", RunStatus.EXITED, 0)
+    assert candidate.ended is not None
+    candidate = Run(
+        replace(candidate.started, snapshot="/private/input", snapshot_digest="f" * 64),
+        replace(candidate.ended, snapshot_integrity=integrity),
+    )
+    assert runs.failed(candidate)
+    assert runs.corrections([failed, candidate]) == {}

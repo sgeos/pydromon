@@ -2526,7 +2526,16 @@ class RunEnded:
     holds no final line or could not be read, and for a lost run, which has no
     result."""
 
+    snapshot_integrity: str | None = None
+
     def __post_init__(self) -> None:
+        if self.snapshot_integrity not in (
+            None,
+            "unchanged",
+            "changed",
+            "unverifiable",
+        ):
+            raise InvalidField("snapshot_integrity must name a verification outcome")
         check_id("run_id", self.run_id)
         if self.coverage is not None:
             seen: set[str] = set()

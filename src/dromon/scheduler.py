@@ -6867,7 +6867,9 @@ class Scheduler:
         # reason is read with the receipt. Older tails stay in the log and in the
         # runs view.
         lines[0] += _run_tail(found[-1])
-        lines[0] += _tree_text(found[-1].started, tree_now, content_now)
+        lines[0] += _tree_text(
+            found[-1].started, tree_now, content_now, found[-1].ended
+        )
         return (
             f"previous is {found[-1].started.run_id}. Declared commands: {declared}.\n"
             + "\n".join(lines)
@@ -7325,6 +7327,7 @@ class Scheduler:
         if run is None or run.ended is not None:
             return
         note, tail = self._screened_output(run.started.line_id, finding)
+        integrity = None
         if run.started.snapshot is not None and run.started.snapshot_digest is not None:
             snapshot_path = Path(run.started.snapshot)
             snapshot_digest = run.started.snapshot_digest
@@ -7349,6 +7352,7 @@ class Scheduler:
                 format_due(self._wall_clock()),
                 tail,
                 finding.coverage,
+                integrity,
             )
         )
         self._run_children.pop(finding.run_id, None)
@@ -17852,6 +17856,13 @@ def _run_view(
         "state": "running" if ended is None else ended.status.value,
         "ended_at": None if ended is None else ended.ended_at,
         "exit_code": None if ended is None else ended.exit_code,
+        "failed": runs.failed(run),
+        "snapshot_integrity": None if ended is None else ended.snapshot_integrity,
+        "covers_snapshot": (
+            None
+            if started.snapshot is None
+            else ended is not None and ended.snapshot_integrity == "unchanged"
+        ),
         "output_bytes": None if ended is None else ended.output_bytes,
         "output_digest": None if ended is None else ended.output_digest,
         "note": None if ended is None else _listed_text(ended.note, run_id, detail),
@@ -17909,7 +17920,10 @@ def _tree_or_failure(directory: Path) -> TreeNow:
 
 
 def _tree_text(
-    started: RunStarted, tree_now: TreeNow | None, content_now: str | None = None
+    started: RunStarted,
+    tree_now: TreeNow | None,
+    content_now: str | None = None,
+    ended: RunEnded | None = None,
 ) -> str:
     """Whether the run ``started`` still covers its working directory, for the
     latest run in ``run_status``, or nothing. **Round 16, item 5, core's request
@@ -17918,6 +17932,13 @@ def _tree_text(
     recorded with no tree, before the field or where the tree could not be read as
     it started, says that its coverage is unknown. The comparison is as
     ``readiness.tree_digest`` describes, with its residuals."""
+    if started.snapshot is not None and (
+        ended is None or ended.snapshot_integrity != "unchanged"
+    ):
+        return (
+            ". This run does not establish coverage of its starting snapshot digest"
+            " or the current tree because snapshot integrity is not verified unchanged"
+        )
     if started.commit is not None:
         return ""
     if started.tree is None:
@@ -18031,6 +18052,8 @@ def _run_line(run: Run) -> str:
     ended = run.ended
     if ended is None:
         return f"{head}, still running as process {started.pid}"
+    if started.snapshot is not None and ended.snapshot_integrity != "unchanged":
+        head += ", gate verification failed and starting snapshot coverage is invalid"
     code = "" if ended.exit_code is None else f" with exit code {ended.exit_code}"
     digest = (
         ""

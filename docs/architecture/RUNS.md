@@ -1752,8 +1752,14 @@ After the supervisor ends, the daemon computes the snapshot manifest again on
 its worker before cleanup and records the result in the end receipt note.
 `unchanged` means the final listed inputs match the starting digest. `changed`
 means they differ. `unverifiable` means the bounded check was refused or could
-not read the copy. A successful command exit with either latter result does not
-establish coverage of the recorded inputs. The check uses the same byte, file
+not read the copy. A command exit with either latter result is a failed gate regardless of its
+exit code. The structured `snapshot_integrity` field records the outcome. A
+snapshot gate passes only with an unchanged result and process exit zero. An
+older snapshot receipt without integrity verification also fails closed. The
+raw command exit code is preserved. Structured receipts expose `failed` and
+`covers_snapshot` so callers do not have to infer integrity from prose or exit
+code. Failed integrity cannot correct an earlier
+failed gate, and both receipt interfaces deny coverage of the starting digest. The check uses the same byte, file
 and time bounds and a temporary copy that is removed afterwards. Ignored build
 outputs do not enter the manifest. Nonignored additions do enter it. The check
 cannot detect a temporary edit restored before verification, nor prevent
