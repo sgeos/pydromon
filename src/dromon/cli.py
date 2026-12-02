@@ -359,6 +359,15 @@ def _line_row(line: Mapping[str, object]) -> str:
         if cost.get("unknown_cost") not in (None, 0):
             text += f", {cost.get('unknown_cost')} of unknown cost"
         parts.append(text)
+    failure = line.get("last_failure")
+    if isinstance(failure, dict):
+        detail = cast(Mapping[str, object], failure)
+        parts.append(
+            f"last failure {detail.get('cause')}, class {detail.get('error_class')}"
+        )
+        reason = detail.get("closing_reason")
+        if isinstance(reason, str) and reason:
+            parts.append(f"untrusted engine diagnostic {reason}")
     return ", ".join(parts)
 
 

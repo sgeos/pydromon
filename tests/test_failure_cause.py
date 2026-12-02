@@ -63,10 +63,25 @@ class Recorder:
         if action is not None:
             action()
         subtype = self.world.subtypes.pop(self.spec.line_id, "success")
-        return TurnReport(subtype, 1, "ok", (), None, None, "session-1", None, 0.0)
+        return TurnReport(
+            subtype,
+            1,
+            "ok",
+            (),
+            None,
+            None,
+            "session-1",
+            None,
+            0.0,
+            failure_reason=self.world.reason,
+            failure_class=self.world.failure_class,
+        )
 
 
 class World:
+    reason: str | None = None
+    failure_class: str | None = None
+
     def __init__(self, path: Path, root: Path) -> None:
         self.path = path
         self.root = root
@@ -603,3 +618,61 @@ def test_literal_credential_crossing_reason_cut_is_masked(world: World) -> None:
     end = last_end(world)
     assert end.closing_reason == "x" * 230 + "***"
     assert literal[:10] not in encode(end)
+
+
+@pytest.mark.parametrize(
+    "reason, expected",
+    [
+        ("provider refused this request", "provider refused this request"),
+        ("hostile\n\x1b[31m\x00text", "hostile  [31m text"),
+        ("x" * 500, "x" * 240),
+        ("x" * 65537, None),
+        ("token=abcdef123", "token=***"),
+    ],
+)
+def test_reported_reason_reaches_end_status_and_hold(
+    world: World, reason: str, expected: str | None
+) -> None:
+    world.reason = reason
+    world.failure_class = "provider_safety_refusal"
+    world.subtypes["alpha"] = "failed"
+    world.turn()
+    end = last_end(world)
+    assert end.closing_reason == expected
+    assert end.failure_class == "provider_safety_refusal"
+    assert end.failure == FailureCause.REFUSED
+    assert decode(encode(end)) == end
+    assert world.status(detail=False)["last_failure"]["closing_reason"] == expected
+    line = world.log.state.lines["alpha"]
+    assert line.held_by is not None
+    question = world.log.state.messages[line.held_by]
+    if expected:
+        assert expected in question.body
+        assert "Untrusted engine diagnostic" in question.body
+
+
+def test_reported_reason_screen_fails_closed(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.reason = "private text"
+
+    def discloses(*args: str) -> bool:
+        return True
+
+    monkeypatch.setattr(world.scheduler, "discloses", discloses)
+    world.subtypes["alpha"] = "failed"
+    world.turn()
+    assert last_end(world).closing_reason is None
+
+
+def test_reported_reason_screen_sees_suffix_before_truncation(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def discloses(*texts: str) -> bool:
+        return any("withhold-this" in text for text in texts)
+
+    monkeypatch.setattr(world.scheduler, "discloses", discloses)
+    world.reason = "x" * 300 + "withhold-this"
+    world.subtypes["alpha"] = "failed"
+    world.turn()
+    assert last_end(world).closing_reason is None

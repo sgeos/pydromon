@@ -614,3 +614,20 @@ def test_peer_key_prints_the_pin_and_takes_no_name(
     assert cli.main([*base, "key", "studio"]) == exits.USAGE
     assert "takes no peer name" in capsys.readouterr().err
     assert len(sent) == 1
+
+
+def test_status_line_includes_screened_engine_failure_reason() -> None:
+    from dromon.cli import _line_row  # pyright: ignore[reportPrivateUsage]
+
+    row = _line_row(
+        {
+            "line_id": "alpha",
+            "last_failure": {
+                "cause": "refused",
+                "error_class": "provider_safety_refusal",
+                "closing_reason": "provider refused request",
+            },
+        }
+    )
+    assert "provider_safety_refusal" in row
+    assert "untrusted engine diagnostic provider refused request" in row

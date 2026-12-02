@@ -1875,6 +1875,10 @@ class TurnReport:
     Claude Code's, or ``None`` for Claude Code's."""
     cost_partial: bool = False
     """Whether the reported cost omits unpriced calls and is a lower bound."""
+    failure_reason: str | None = None
+    """Untrusted engine diagnostic, screened by the scheduler before persistence."""
+    failure_class: str | None = None
+    """Adapter-selected fixed failure class, never an arbitrary engine identifier."""
     sandbox_mode: str | None = None
     """The sandbox the turn ran in, as the adapter knows it, such as ``enabled`` or
     ``none``, or ``None`` where the adapter does not say. Row 8 of the T3 Code

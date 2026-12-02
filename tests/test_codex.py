@@ -2945,3 +2945,50 @@ def test_stdio_placeholder_cannot_select_a_path_program() -> None:
     assert command.is_absolute()
     assert not command.exists()
     assert str(command) == "/nonexistent/dromon-disabled-server"
+
+
+@pytest.mark.parametrize(
+    "code, expected",
+    [
+        ("content_filter", "provider_safety_refusal"),
+        ("safety_refusal", "provider_safety_refusal"),
+        ("httpConnectionFailed", "transport_failure"),
+        ("model_context_window_exceeded", "context_limit"),
+        ("unknown hostile code", None),
+    ],
+)
+def test_turn_error_maps_only_known_codes(code: str, expected: str | None) -> None:
+    from dromon.codex import turn_error
+
+    assert turn_error({"message": "reason", "code": code}) == ("reason", expected)
+
+
+def test_turn_error_withholds_oversized_and_malformed_messages() -> None:
+    from dromon.codex import turn_error
+
+    assert turn_error(None) == (None, None)
+    assert turn_error({"message": 3}) == (None, None)
+    reason, _ = turn_error({"message": "x" * 65537})
+    assert reason is not None and len(reason) < 100
+
+
+def test_failed_turn_preserves_structured_error_in_report() -> None:
+    server = FakeServer(
+        [
+            notice(
+                "turn/completed",
+                threadId="th",
+                turn={
+                    "id": "t1",
+                    "status": "failed",
+                    "error": {
+                        "message": "provider refused the request",
+                        "type": "content_filter",
+                    },
+                },
+            )
+        ]
+    )
+    report = run(line(server))
+    assert report.failure_reason == "provider refused the request"
+    assert report.failure_class == "provider_safety_refusal"
