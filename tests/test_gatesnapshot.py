@@ -514,3 +514,114 @@ def test_preflight_accepts_trusted_tool_targets(tmp_path: Path) -> None:
         executable.write_text("#!/bin/sh\nexit 0\n")
         executable.chmod(0o755)
     gatesnapshot.check_tools(("./scripts/check.sh",), {"PATH": str(tmp_path)})
+
+
+def test_short_private_temporary_directory_and_cleanup(tmp_path: Path) -> None:
+    import os
+    import stat
+    from dromon import commitruns
+    from dromon.paths import project_paths, MAX_SOCKET_PATH_BYTES
+
+    base = tmp_path / "private"
+    run = base / "r-short"
+    tree = run / "input"
+    tree.mkdir(parents=True)
+    env = gatesnapshot.environment(tree, {})
+    temporary = Path(env["TMPDIR"])
+    try:
+        assert temporary.parent == Path("/tmp")  # noqa: S108
+        assert stat.S_IMODE(temporary.stat().st_mode) == 0o700
+        assert temporary.stat().st_uid == os.getuid()
+        runtime = temporary / "drr12345678" / "run"
+        assert (
+            len(os.fsencode(project_paths(tree, runtime).socket))
+            <= MAX_SOCKET_PATH_BYTES
+        )
+        assert gatesnapshot.environment(tree, {})["TMPDIR"] == str(temporary)
+        commitruns.remove_checkout(base, "r-short")
+        assert not temporary.exists()
+    finally:
+        if temporary.exists():
+            gatesnapshot.remove_temporary(run)
+
+
+def test_temporary_directory_rejects_link(tmp_path: Path) -> None:
+    import shutil
+
+    temporary = gatesnapshot.temporary_directory(tmp_path)
+    temporary.rmdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    temporary.symlink_to(target, target_is_directory=True)
+    try:
+        with pytest.raises(OSError):
+            gatesnapshot.temporary_directory(tmp_path)
+    finally:
+        temporary.unlink()
+        shutil.rmtree(target)
+
+
+@pytest.mark.parametrize("self_target", [False, True])
+def test_temporary_cleanup_never_interprets_nested_markers(
+    tmp_path: Path, self_target: bool
+) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    temporary = gatesnapshot.temporary_directory(first)
+    victim = gatesnapshot.temporary_directory(second)
+    try:
+        target = first if self_target else second
+        (temporary / "gate-tmp").write_bytes((target / "gate-tmp").read_bytes())
+        gatesnapshot.remove_temporary(first)
+        assert not temporary.exists()
+        assert victim.is_dir()
+    finally:
+        gatesnapshot.remove_temporary(second)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_temporary_reuse_refuses_missing_or_replaced_directory(
+    tmp_path: Path, replace: bool
+) -> None:
+    import shutil
+
+    temporary = gatesnapshot.temporary_directory(tmp_path)
+    original = temporary.with_name(temporary.name + "-original")
+    temporary.rename(original)
+    if replace:
+        temporary.mkdir(mode=0o700)
+    try:
+        with pytest.raises((OSError, gatesnapshot.SnapshotRefused)):
+            gatesnapshot.temporary_directory(tmp_path)
+        with pytest.raises((OSError, gatesnapshot.SnapshotRefused)):
+            gatesnapshot.remove_temporary(tmp_path)
+        assert temporary.exists() == replace
+    finally:
+        if replace:
+            shutil.rmtree(temporary)
+        original.rename(temporary)
+        gatesnapshot.remove_temporary(tmp_path)
+
+
+def test_temporary_name_is_recorded_before_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    mkdir = os.mkdir
+
+    def interrupt(
+        path: object, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> None:
+        del path, mode, dir_fd
+        assert (tmp_path / "gate-tmp").read_text().startswith("dg-")
+        raise OSError("interrupted before directory creation")
+
+    monkeypatch.setattr(os, "mkdir", interrupt)
+    with pytest.raises(OSError, match="interrupted"):
+        gatesnapshot.temporary_directory(tmp_path)
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    with pytest.raises(gatesnapshot.SnapshotRefused, match="incomplete"):
+        gatesnapshot.temporary_directory(tmp_path)

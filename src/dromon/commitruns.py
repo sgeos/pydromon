@@ -625,6 +625,12 @@ def _remove_entry(base: Path, name: str) -> None:
     try:
         found = os.lstat(name, dir_fd=directory)
         if stat.S_ISDIR(found.st_mode):
+            from dromon import gatesnapshot
+
+            try:
+                gatesnapshot.remove_temporary(base / name)
+            except gatesnapshot.SnapshotRefused as error:
+                raise CommitRefused(str(error)) from error
             shutil.rmtree(name, dir_fd=directory)
         else:
             os.unlink(name, dir_fd=directory)
