@@ -2365,6 +2365,23 @@ def run_scope(line_id: str, role_id: str | None) -> tuple[str, str]:
 
 
 @dataclass(frozen=True, slots=True)
+class RunRegistryReloaded:
+    """Operator audit of a validated run registry replacement."""
+
+    operator_id: str
+    previous_digest: str
+    config_digest: str
+    reloaded_at: str
+
+    def __post_init__(self) -> None:
+        check_id("operator_id", self.operator_id)
+        for value in (self.previous_digest, self.config_digest):
+            if DIGEST_PATTERN.fullmatch(value) is None:
+                raise InvalidField("registry digest must be SHA-256")
+        parse_due(self.reloaded_at)
+
+
+@dataclass(frozen=True, slots=True)
 class RunStarted:
     """The daemon started a project-declared command for a line under a supervisor,
     with the supervisor's process identifier and the start time the process table
@@ -2437,9 +2454,33 @@ class RunStarted:
     ``None`` for a commit run, for a run recorded before the field, or where the
     content could not be told. Where ``tree`` differs later and this does not, the
     run still covers the files, as after a commit of exactly the tree it ran."""
+    authorization: str | None = None
+    config_digest: str | None = None
+    execution_dir: str | None = None
+    main_commit: str | None = None
+    main_tree: str | None = None
+    interpreter: str | None = None
+    main_dir: str | None = None
 
     def __post_init__(self) -> None:
         check_id("run_id", self.run_id)
+        for name in ("authorization", "execution_dir", "interpreter", "main_dir"):
+            value = getattr(self, name)
+            if value is not None:
+                check_text(name, value, MAX_TASK_PATH_BYTES)
+        for name in ("execution_dir", "interpreter", "main_dir"):
+            value = getattr(self, name)
+            if value is not None and not value.startswith("/"):
+                raise InvalidField(f"{name} must be absolute")
+        for name in ("config_digest", "main_tree"):
+            value = getattr(self, name)
+            if value is not None and DIGEST_PATTERN.fullmatch(value) is None:
+                raise InvalidField(f"{name} must be a SHA-256 digest")
+        if (
+            self.main_commit is not None
+            and COMMIT_PATTERN.fullmatch(self.main_commit) is None
+        ):
+            raise InvalidField("main_commit must be a full hexadecimal commit")
         if self.tree is not None and DIGEST_PATTERN.fullmatch(self.tree) is None:
             raise InvalidField("tree must be null or a SHA-256 digest in hex")
         if self.tree is not None and self.commit is not None:
@@ -2898,6 +2939,7 @@ type Event = (
     | LeaseAcquired
     | LeaseCapped
     | LeaseReleased
+    | RunRegistryReloaded
     | RunStarted
     | RunEnded
     | RunCleared
@@ -3772,6 +3814,9 @@ class State:
                     raise EventRejected(
                         f"line {event.line_id} holds no lease {event.name}"
                     )
+            case RunRegistryReloaded():
+                if event.operator_id not in self.operators:
+                    raise EventRejected(f"no operator {event.operator_id}")
             case RunStarted():
                 self._check_run_started(event)
             case RunEnded():
@@ -4282,6 +4327,8 @@ class State:
                 )
             case LeaseReleased():
                 del self.leases[event.name]
+            case RunRegistryReloaded():
+                pass
             case RunStarted():
                 self.runs[event.run_id] = Run(event)
                 self.latest_runs[run_scope(event.line_id, event.role_id)] = event.run_id

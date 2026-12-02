@@ -100,6 +100,7 @@ from dromon.model import (
     RunQueued,
     RunRetargeted,
     RunEnded,
+    RunRegistryReloaded,
     RunStarted,
     RunStatus,
     CommitRunRefused,
@@ -285,6 +286,12 @@ KIND_FIELDS: Final[dict[str, tuple[str, ...]]] = {
     "lease_acquired": ("name", "line_id", "acquired_at", "expires", "note"),
     "lease_capped": ("name", "line_id", "expires"),
     "lease_released": ("name", "line_id", "cause"),
+    "run_registry_reloaded": (
+        "operator_id",
+        "previous_digest",
+        "config_digest",
+        "reloaded_at",
+    ),
     "run_started": (
         "run_id",
         "line_id",
@@ -304,6 +311,13 @@ KIND_FIELDS: Final[dict[str, tuple[str, ...]]] = {
         "dirty_paths",
         "admitted_by",
         "content",
+        "authorization",
+        "config_digest",
+        "execution_dir",
+        "main_commit",
+        "main_tree",
+        "interpreter",
+        "main_dir",
     ),
     "run_ended": (
         "run_id",
@@ -473,6 +487,13 @@ OMITTED_WHEN_NULL: Final[dict[str, tuple[str, ...]]] = {
         "dirty_paths",
         "admitted_by",
         "content",
+        "authorization",
+        "config_digest",
+        "execution_dir",
+        "main_commit",
+        "main_tree",
+        "interpreter",
+        "main_dir",
     ),
     "run_ended": ("output_tail", "coverage"),
     "run_queued": ("content",),
@@ -879,6 +900,13 @@ def _to_wire(event: Event) -> tuple[str, dict[str, object]]:
                 "line_id": event.line_id,
                 "cause": event.cause.value,
             }
+        case RunRegistryReloaded():
+            return "run_registry_reloaded", {
+                "operator_id": event.operator_id,
+                "previous_digest": event.previous_digest,
+                "config_digest": event.config_digest,
+                "reloaded_at": event.reloaded_at,
+            }
         case RunStarted():
             return "run_started", {
                 "run_id": event.run_id,
@@ -899,6 +927,13 @@ def _to_wire(event: Event) -> tuple[str, dict[str, object]]:
                 "dirty_paths": event.dirty_paths,
                 "admitted_by": event.admitted_by,
                 "content": event.content,
+                "authorization": event.authorization,
+                "config_digest": event.config_digest,
+                "execution_dir": event.execution_dir,
+                "main_dir": event.main_dir,
+                "main_commit": event.main_commit,
+                "main_tree": event.main_tree,
+                "interpreter": event.interpreter,
             }
         case RunEnded():
             return "run_ended", {
@@ -1312,6 +1347,13 @@ def _from_wire(kind: str, data: dict[str, object]) -> Event:
                 _str(data, "line_id"),
                 _member(data, "cause", LeaseEnd),
             )
+        case "run_registry_reloaded":
+            return RunRegistryReloaded(
+                _str(data, "operator_id"),
+                _str(data, "previous_digest"),
+                _str(data, "config_digest"),
+                _str(data, "reloaded_at"),
+            )
         case "run_started":
             return RunStarted(
                 _str(data, "run_id"),
@@ -1332,6 +1374,13 @@ def _from_wire(kind: str, data: dict[str, object]) -> Event:
                 _optional_int(data, "dirty_paths"),
                 _optional_str(data, "admitted_by"),
                 _optional_str(data, "content"),
+                _optional_str(data, "authorization"),
+                _optional_str(data, "config_digest"),
+                _optional_str(data, "execution_dir"),
+                _optional_str(data, "main_commit"),
+                _optional_str(data, "main_tree"),
+                _optional_str(data, "interpreter"),
+                _optional_str(data, "main_dir"),
             )
         case "run_ended":
             return RunEnded(

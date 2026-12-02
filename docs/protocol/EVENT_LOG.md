@@ -993,3 +993,19 @@ release event cannot recover a holder that was already removed.
 The newest-role journal index is derived after replay and is absent from the wire
 format and snapshots.
 
+
+## Run registry audit and provenance
+
+**Round 21.** `run_registry_reloaded` records `operator_id`, `previous_digest`,
+`config_digest` and `reloaded_at`. The operator must be registered. Both digests
+are full SHA-256 hexadecimal strings. Application changes no replayed registry
+state. The operator file supplies the registry at startup. The event is an audit
+record of an installation in that daemon.
+
+`run_started` gains nullable `authorization`, `config_digest`, `execution_dir`,
+`main_dir`, `main_commit`, `main_tree` and `interpreter`. Missing fields decode as
+null, and null fields are omitted when encoded. The commit uses the existing full
+commit syntax. Registry and tree digests use SHA-256. Text fields retain the task
+path byte bound. [Supervised Runs](../architecture/RUNS.md) defines their evidence
+limits and the supervisor interpreter distinction. These fields and the new audit
+kind require the branch rollback floor.

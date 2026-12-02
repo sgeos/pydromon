@@ -1,0 +1,1 @@
+The representative replay now includes the registry audit event and all run start provenance fields. The codec field table follows the model field order. A new pin records this expanded verification surface without replacing the previous pin.

@@ -2320,10 +2320,15 @@ def _reload(paths: ProjectPaths, arguments: argparse.Namespace) -> int:
     notice to a line, since a run-time change of a role is not undone silently, and
     each warning about the file, as ``dromon config`` gives them. **Round 17, items 6
     and 7.**"""
-    del arguments
-    result = _call(paths, "reload", Operation.RELOAD_PROJECT, {})
+    args: dict[str, object] = {}
+    if arguments.runs_only:
+        args = {"runs_only": True, "operator": arguments.operator}
+    result = _call(paths, "reload", Operation.RELOAD_PROJECT, args)
     if isinstance(result, int):
         return result
+    if arguments.runs_only:
+        print(f"run registry {result.get('runs_digest')}")
+        return exits.OK
     notices = cast(list[object], result.get("role_notices", []))
     warnings = cast(list[object], result.get("warnings", []))
     for key, value in sorted(result.items()):
@@ -3938,6 +3943,9 @@ def _upgrade_check_arguments(command: argparse.ArgumentParser) -> None:
         " checkout this code runs from",
     )
     command.add_argument("--json", action="store_true", help="print the checks as JSON")
+    command.add_argument(
+        "--verbose", action="store_true", help="include full upgrade diagnostics"
+    )
 
 
 def _upgrade_check(arguments: argparse.Namespace) -> int:
@@ -3956,13 +3964,17 @@ def _upgrade_check(arguments: argparse.Namespace) -> int:
         document = {
             "passed": report.passed,
             "checks": [
-                {"name": c.name, "outcome": c.outcome.value, "detail": c.detail}
+                {
+                    "name": c.name,
+                    "outcome": c.outcome.value,
+                    "detail": upgrade.check_detail(c, verbose=arguments.verbose),
+                }
                 for c in report.checks
             ],
         }
         print(json.dumps(document, indent=2))
     else:
-        print(upgrade.render(report), end="")
+        print(upgrade.render(report, verbose=arguments.verbose), end="")
     return exits.OK if report.passed else exits.FAILURE
 
 
@@ -4066,6 +4078,13 @@ def build_parser() -> argparse.ArgumentParser:
             )
         if name == "upgrade-check":
             _upgrade_check_arguments(command)
+        if name == "reload":
+            command.add_argument(
+                "--runs-only",
+                action="store_true",
+                help="reload only the validated run registry",
+            )
+            command.add_argument("--operator", default=default_operator())
         if name == "renew":
             command.add_argument("line_id", help="the line to renew")
         if name == "retire":
