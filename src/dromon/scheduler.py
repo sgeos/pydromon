@@ -6691,13 +6691,19 @@ class Scheduler:
                     commitruns.daemon_interpreter()
                 )
                 try:
+                    writable_roots = self._gate_writable_roots()
                     environment = gatesnapshot.environment(
                         command_dir,
                         interpreter,
-                        writable_roots=self._gate_writable_roots(),
+                        writable_roots=writable_roots,
                         gate_path=self._gate_path,
                     )
-                    gatesnapshot.check_tools(argv, environment)
+                    gatesnapshot.check_tools(
+                        argv,
+                        environment,
+                        writable_roots=writable_roots,
+                        snapshot=command_dir,
+                    )
                 except gatesnapshot.SnapshotRefused as error:
                     raise runs.RunRefused(str(error)) from error
             # Round 17, item 3. A cancellation while the supervisor starts must not
@@ -6767,7 +6773,18 @@ class Scheduler:
                     ",".join(sorted(environment))
                     if snapshot_digest is not None
                     else None,
-                    environment["PATH"] if snapshot_digest is not None else None,
+                    hashlib.sha256(environment["PATH"].encode()).hexdigest()
+                    if snapshot_digest is not None
+                    else None,
+                    len(
+                        [
+                            entry
+                            for entry in environment["PATH"].split(os.pathsep)
+                            if entry
+                        ]
+                    )
+                    if snapshot_digest is not None
+                    else None,
                 )
                 self._log.append(started)
             except BaseException:
@@ -18165,7 +18182,8 @@ def _run_view(
         "snapshot": started.snapshot,
         "snapshot_digest": started.snapshot_digest,
         "environment_names": started.environment_names,
-        "path_directories": started.path_directories,
+        "gate_path_digest": started.gate_path_digest,
+        "gate_path_count": started.gate_path_count,
         "tree": started.tree,
         "workdir_commit": started.workdir_commit,
         "dirty_paths": started.dirty_paths,
@@ -18375,8 +18393,11 @@ def _run_line(run: Run) -> str:
     )
     if started.snapshot_digest is not None:
         head += f", private snapshot SHA-256 {started.snapshot_digest}"
-    if started.path_directories is not None:
-        head += f", PATH directories {started.path_directories}"
+    if started.gate_path_digest is not None:
+        head += (
+            f", PATH SHA-256 {started.gate_path_digest}, "
+            f"{started.gate_path_count} directories"
+        )
     if started.environment_names is not None:
         head += f", environment names {started.environment_names}"
     if started.execution_dir is not None:

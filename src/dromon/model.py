@@ -2466,15 +2466,20 @@ class RunStarted:
     snapshot: str | None = None
     snapshot_digest: str | None = None
     environment_names: str | None = None
-    path_directories: str | None = None
+    gate_path_digest: str | None = None
+    gate_path_count: int | None = None
 
     def __post_init__(self) -> None:
-        if self.path_directories is not None:
-            check_text("path_directories", self.path_directories, 16384)
-            if any(
-                not part.startswith("/") for part in self.path_directories.split(":")
+        if (self.gate_path_digest is None) != (self.gate_path_count is None):
+            raise InvalidField("gate PATH digest and count must be given together")
+        if self.gate_path_digest is not None:
+            if DIGEST_PATTERN.fullmatch(self.gate_path_digest) is None:
+                raise InvalidField("gate_path_digest must be a SHA-256 digest")
+            if (
+                type(self.gate_path_count) is not int
+                or not 0 <= self.gate_path_count <= 16384
             ):
-                raise InvalidField("path_directories must hold absolute directories")
+                raise InvalidField("gate_path_count must be a bounded directory count")
         if self.environment_names is not None:
             check_text("environment_names", self.environment_names, 512)
             names = self.environment_names.split(",")

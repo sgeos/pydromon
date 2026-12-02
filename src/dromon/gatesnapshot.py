@@ -233,10 +233,38 @@ def integrity(tree: Path, expected: str) -> str:
         return "unverifiable"
 
 
-def check_tools(argv: Sequence[str], environment: Mapping[str, str]) -> None:
+def check_tools(
+    argv: Sequence[str],
+    environment: Mapping[str, str],
+    *,
+    writable_roots: Sequence[Path] = (),
+    snapshot: Path | None = None,
+) -> None:
     """Refuse a check.sh gate before launch with fixed tool names only."""
+    from dromon import codex
+
+    roots = (*writable_roots, *((snapshot,) if snapshot is not None else ()))
     if any(Path(argument).name == "check.sh" for argument in argv):
         for tool in ("uv", "git", "shellcheck"):
-            resolved = shutil.which(tool, path=environment["PATH"])
-            if resolved is None:
+            found = shutil.which(tool, path=environment["PATH"])
+            if found is None:
                 raise SnapshotRefused(f"gate required tool unavailable: {tool}")
+
+            try:
+                selected = Path(found).absolute()
+                resolved = selected.resolve(strict=True)
+                # Reuse the Codex launch boundary for selected and resolved names.
+                writable = codex._line_writable(selected, roots)  # pyright: ignore[reportPrivateUsage]
+                writable = writable or any(
+                    os.path.commonpath(
+                        [str(resolved).casefold(), str(root.resolve()).casefold()]
+                    )
+                    == str(root.resolve()).casefold()
+                    for root in roots
+                )
+            except (OSError, RuntimeError):
+                raise SnapshotRefused(
+                    f"gate required tool unavailable: {tool}"
+                ) from None
+            if writable:
+                raise SnapshotRefused(f"gate required tool is line-writable: {tool}")

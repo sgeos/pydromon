@@ -1742,7 +1742,7 @@ private to the run. The interpreter is selected by the daemon and Python downloa
 are disabled. Tool lookup and cache selection follow the operator environment as
 described below. Python startup settings and test selection variables are not
 inherited. The receipt records sorted comma separated `environment_names` and the
-filtered `path_directories`. Cache locations are not recorded. The interpreter,
+PATH digest and directory count. Cache locations are not recorded. The interpreter,
 its installed site customizations, selected tools and cache remain trusted external
 inputs. This environment is not a filesystem sandbox.
 
@@ -1869,9 +1869,15 @@ Snapshot gates derive PATH from the daemon environment. The operator can overrid
 with the string `runs.gate_path` in the project file. Filtering preserves order and
 removes relative entries, absent directories and directories within any configured
 line workdir, additional writable root or snapshot. Links are resolved before the
-comparison. Receipts record the resulting directories beside the environment names.
+comparison. Receipts record only a SHA-256 digest of the resulting PATH string and the directory
+count beside the environment names. Directory text is not recorded for new runs.
 The check.sh preflight requires uv, git and shellcheck and refuses a missing tool
-with a fixed reason naming only the tool.
+with a fixed reason naming only the tool. Each selected executable and its resolved
+target are checked against line write roots and the snapshot using the Codex launch
+boundary. This also rejects individual file grants and links from retained directories.
+The script invokes its tools by name again. No executable descriptor is pinned between
+preflight and invocation. Replacement or retargeting during that interval, as well as
+interpreters and dependencies loaded by those tools, remains outside this check.
 
 The private HOME does not select the uv cache. UV_CACHE_DIR explicitly preserves the
 daemon environment value or selects the daemon user's platform default. Linux also

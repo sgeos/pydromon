@@ -118,6 +118,30 @@ def test_scheduler_runs_the_start_time_snapshot(
     source = tmp_path / "source"
     source.mkdir()
     rig = Rig(source)
+    original_environment = gatesnapshot.environment
+    private_component = "/private-path-" + "sk-" + "a" * 40
+
+    from collections.abc import Mapping, Sequence
+
+    def private_environment(
+        tree: Path,
+        interpreter: dict[str, str],
+        *,
+        daemon_environment: Mapping[str, str] | None = None,
+        writable_roots: Sequence[Path] = (),
+        gate_path: str | None = None,
+    ) -> dict[str, str]:
+        value = original_environment(
+            tree,
+            interpreter,
+            daemon_environment=daemon_environment,
+            writable_roots=writable_roots,
+            gate_path=gate_path,
+        )
+        value["PATH"] += ":" + private_component
+        return value
+
+    monkeypatch.setattr(gatesnapshot, "environment", private_environment)
     monkeypatch.setenv("PYTEST_ADDOPTS", "-k no_tests_can_match")
     monkeypatch.setenv("PYTHONPATH", "/hostile/python/path")
     try:
@@ -155,8 +179,22 @@ def test_scheduler_runs_the_start_time_snapshot(
         assert started.interpreter == sys.executable
         assert started.snapshot is not None
         assert started.snapshot_digest is not None
-        assert started.path_directories is not None
-        assert str(source) not in started.path_directories.split(":")
+        from dromon import codec
+        import hashlib
+
+        assert private_component not in codec.encode(started)
+        assert started.gate_path_digest is not None
+        assert started.gate_path_count is not None
+        captured_env = private_environment(
+            Path(started.snapshot or "/"),
+            {},
+            writable_roots=rig.scheduler._gate_writable_roots(),  # pyright: ignore[reportPrivateUsage]
+        )
+        assert (
+            started.gate_path_digest
+            == hashlib.sha256(captured_env["PATH"].encode()).hexdigest()
+        )
+        assert started.gate_path_count == len(captured_env["PATH"].split(":"))
         assert started.environment_names is not None
         assert "PYTHONPATH" not in started.environment_names
         assert "PYTEST_ADDOPTS" not in started.environment_names
@@ -187,9 +225,12 @@ def test_scheduler_runs_the_start_time_snapshot(
         )
         assert view["failed"] is (integrity != "unchanged")
         assert view["covers_snapshot"] is (integrity == "unchanged")
-        assert view["path_directories"] == started.path_directories
+        assert view["gate_path_digest"] == started.gate_path_digest
+        assert view["gate_path_count"] == started.gate_path_count
         details = cli._receipt_details(view)  # pyright: ignore[reportPrivateUsage]
-        assert f"PATH directories: {started.path_directories}" in details
+        assert any(started.gate_path_digest in detail for detail in details)
+        assert private_component not in str(view)
+        assert private_component not in str(details)
         if integrity != "unchanged":
             assert "gate result: failed" in details
             assert "starting snapshot coverage is not established" in details
@@ -418,3 +459,58 @@ def test_scheduler_refuses_missing_gate_tools_before_recording_start(
         assert not rig.log.state.runs
     finally:
         rig.log.close()
+
+
+@pytest.mark.parametrize("tool", ["uv", "git", "shellcheck"])
+@pytest.mark.parametrize("grant", ["link", "file", "subtree", "snapshot"])
+def test_preflight_rejects_tool_targets_under_write_grants(
+    tmp_path: Path,
+    tool: str,
+    grant: str,
+) -> None:
+    trusted = tmp_path / "trusted"
+    writable = tmp_path / "line"
+    trusted.mkdir()
+    writable.mkdir()
+    for name in ("uv", "git", "shellcheck"):
+        executable = trusted / name
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+    target = trusted / tool
+    roots: list[Path] = []
+    snapshot: Path | None = None
+    if grant in ("link", "snapshot"):
+        target.unlink()
+        planted = writable / tool
+        planted.write_text("#!/bin/sh\nexit 0\n")
+        planted.chmod(0o755)
+        target.symlink_to(planted)
+        if grant == "snapshot":
+            snapshot = writable
+        else:
+            roots = [writable]
+    elif grant == "file":
+        roots = [target]
+    else:
+        subdir = trusted / "subdir"
+        subdir.mkdir()
+        planted = subdir / tool
+        target.rename(planted)
+        target.symlink_to(planted)
+        roots = [subdir]
+    with pytest.raises(gatesnapshot.SnapshotRefused) as refused:
+        gatesnapshot.check_tools(
+            ("bash", "./scripts/check.sh"),
+            {"PATH": str(trusted)},
+            writable_roots=roots,
+            snapshot=snapshot,
+        )
+    assert str(refused.value) == f"gate required tool is line-writable: {tool}"
+
+
+def test_preflight_accepts_trusted_tool_targets(tmp_path: Path) -> None:
+    for name in ("uv", "git", "shellcheck"):
+        executable = tmp_path / name
+        executable.write_text("#!/bin/sh\nexit 0\n")
+        executable.chmod(0o755)
+    gatesnapshot.check_tools(("./scripts/check.sh",), {"PATH": str(tmp_path)})
