@@ -178,7 +178,7 @@ def environment(
     source = os.environ if daemon_environment is None else daemon_environment
     roots: list[str] = []
     for root in (tree, *writable_roots):
-        roots.append(str(root.absolute()).casefold())
+        roots.append(os.path.abspath(root).casefold())
         with contextlib.suppress(OSError, RuntimeError):
             roots.append(str(root.resolve()).casefold())
     directories: list[str] = []

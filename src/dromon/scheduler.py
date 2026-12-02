@@ -6850,7 +6850,9 @@ class Scheduler:
                 expanded = os.path.dirname(expanded[:index])
                 break
         found = Path(expanded)
-        return Path(os.path.abspath(found if found.is_absolute() else workdir / found))
+        # Keep link/.. traversal until the exclusion consumer resolves it.
+        # Lexical normalization alone can name a different writable directory.
+        return found if found.is_absolute() else workdir.absolute() / found
 
     def _gate_writable_roots(self) -> list[Path]:
         """Exclude every configured line workdir and additional write grant."""
@@ -7744,9 +7746,13 @@ class Scheduler:
                 runs.RunRefused,
                 EventRejected,
                 ProcessRefused,
-                LineToolRefused,
             ) as error:
                 return _tool_error(str(error))
+            except LineToolRefused:
+                # Workdir errors can contain configured paths with private text.
+                return _tool_error(
+                    "run start refused because its working directory is unavailable"
+                )
             if isinstance(started, RunQueued):
                 return _tool_text(
                     f"queued, not started: {self._queue_line(started)}. You are told"

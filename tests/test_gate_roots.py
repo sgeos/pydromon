@@ -96,7 +96,7 @@ def test_run_tool_returns_workdir_refusal_as_tool_error(
 
         async def refuse(*args: object, **kwargs: object) -> None:
             del args, kwargs
-            raise LineToolRefused("workdir is unavailable")
+            raise LineToolRefused("workdir private-configured-path is unavailable")
 
         monkeypatch.setattr(rig.scheduler, "start_run", refuse)
         tool = next(
@@ -104,12 +104,58 @@ def test_run_tool_returns_workdir_refusal_as_tool_error(
             for tool in rig.scheduler.own_tools("alpha")
             if tool.name == START_RUN_TOOL_NAME
         )
+
         async def scenario() -> None:
             reply = await tool.handler({"command": "gate", "previous": "none"})
             assert reply.get("is_error") is True
-            assert "workdir is unavailable" in str(reply["content"])
+            assert "working directory is unavailable" in str(reply["content"])
+            assert "private-configured-path" not in str(reply)
 
         asyncio.run(scenario())
         assert not rig.log.state.runs
+    finally:
+        rig.log.close()
+
+
+@pytest.mark.parametrize("grant", [False, True])
+def test_gate_roots_preserve_link_before_parent(tmp_path: Path, grant: bool) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    outside = tmp_path / "outside"
+    (outside / "child").mkdir(parents=True)
+    real_tools = outside / "tools"
+    real_tools.mkdir()
+    lexical_tools = source / "tools"
+    lexical_tools.mkdir()
+    (source / "alias").symlink_to(outside / "child", target_is_directory=True)
+    rig = Rig(source)
+    try:
+        config = (
+            LineConfig(
+                workdir=".",
+                sandbox=parse_sandbox(
+                    {"enabled": True, "filesystem": {"allowWrite": ["alias/../tools"]}},
+                    operator=True,
+                ),
+            )
+            if grant
+            else LineConfig(workdir="alias/../tools")
+        )
+        rig.scheduler.configure_line("beta", config)
+        roots = rig.scheduler._gate_writable_roots()  # pyright: ignore[reportPrivateUsage]
+        raw = source / "alias" / ".." / "tools"
+        assert raw in roots
+        assert raw.resolve() == real_tools
+        tree = tmp_path / "input"
+        tree.mkdir()
+        # Isolate this grant so broader temporary-directory exclusions cannot
+        # hide a failure to exclude either spelling of the configured path.
+        env = gatesnapshot.environment(
+            tree,
+            {},
+            daemon_environment={"PATH": f"{real_tools}:{lexical_tools}:/usr/bin"},
+            writable_roots=[raw],
+        )
+        assert env["PATH"] == "/usr/bin"
     finally:
         rig.log.close()
