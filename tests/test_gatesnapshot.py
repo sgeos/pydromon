@@ -155,6 +155,8 @@ def test_scheduler_runs_the_start_time_snapshot(
         assert started.interpreter == sys.executable
         assert started.snapshot is not None
         assert started.snapshot_digest is not None
+        assert started.path_directories is not None
+        assert str(source) not in started.path_directories.split(":")
         assert started.environment_names is not None
         assert "PYTHONPATH" not in started.environment_names
         assert "PYTEST_ADDOPTS" not in started.environment_names
@@ -185,7 +187,9 @@ def test_scheduler_runs_the_start_time_snapshot(
         )
         assert view["failed"] is (integrity != "unchanged")
         assert view["covers_snapshot"] is (integrity == "unchanged")
+        assert view["path_directories"] == started.path_directories
         details = cli._receipt_details(view)  # pyright: ignore[reportPrivateUsage]
+        assert f"PATH directories: {started.path_directories}" in details
         if integrity != "unchanged":
             assert "gate result: failed" in details
             assert "starting snapshot coverage is not established" in details
@@ -287,6 +291,7 @@ def test_hostile_environment_cannot_deselect_tests(
         "LC_ALL",
         "UV_PYTHON",
         "UV_PYTHON_DOWNLOADS",
+        "UV_CACHE_DIR",
     }
     assert "PYTEST_ADDOPTS" in os.environ
     result = spawn.run(
@@ -319,3 +324,97 @@ def test_invalid_snapshot_cannot_correct_a_failed_gate(integrity: str | None) ->
     )
     assert runs.failed(candidate)
     assert runs.corrections([failed, candidate]) == {}
+
+
+def test_gate_path_filters_roots_links_relative_and_missing(tmp_path: Path) -> None:
+    trusted = tmp_path / "tools"
+    hostile = tmp_path / "line"
+    tree = tmp_path / "input"
+    for directory in (trusted, hostile, tree):
+        directory.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(hostile, target_is_directory=True)
+    value = gatesnapshot.environment(
+        tree,
+        {},
+        daemon_environment={
+            "PATH": (
+                f"relative:{hostile}:{alias}:{tree}:{trusted}:{trusted}:/missing-dir"
+            )
+        },
+        writable_roots=[hostile],
+    )
+    assert value["PATH"] == str(trusted)
+    override = gatesnapshot.environment(
+        tree,
+        {},
+        daemon_environment={"PATH": str(hostile)},
+        writable_roots=[hostile],
+        gate_path=str(trusted),
+    )
+    assert override["PATH"] == str(trusted)
+
+
+@pytest.mark.parametrize("missing", ["uv", "git", "shellcheck"])
+def test_gate_tool_preflight_names_only_missing_tool(
+    tmp_path: Path, missing: str
+) -> None:
+    for name in ("uv", "git", "shellcheck"):
+        if name != missing:
+            executable = tmp_path / name
+            executable.write_text("#!/bin/sh\nexit 0\n")
+            executable.chmod(0o755)
+    with pytest.raises(gatesnapshot.SnapshotRefused) as refused:
+        gatesnapshot.check_tools(
+            ("bash", "./scripts/check.sh"), {"PATH": str(tmp_path)}
+        )
+    assert str(refused.value) == f"gate required tool unavailable: {missing}"
+
+
+def test_gate_cache_is_explicit_and_independent_of_private_home(tmp_path: Path) -> None:
+    tree = tmp_path / "input"
+    tree.mkdir()
+    cache = tmp_path / "shared-cache"
+    source = {
+        "PATH": "/usr/bin",
+        "HOME": str(tmp_path / "operator"),
+        "UV_CACHE_DIR": str(cache),
+    }
+    value = gatesnapshot.environment(tree, {}, daemon_environment=source)
+    assert value["UV_CACHE_DIR"] == str(cache)
+    assert value["HOME"] != source["HOME"]
+    del source["UV_CACHE_DIR"]
+    import sys
+
+    expected = "Library/Caches/uv" if sys.platform == "darwin" else ".cache/uv"
+    assert gatesnapshot.environment(tree, {}, daemon_environment=source)[
+        "UV_CACHE_DIR"
+    ] == str(Path(source["HOME"]) / expected)
+
+
+def test_scheduler_refuses_missing_gate_tools_before_recording_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from dromon import runs
+    from test_queue_same_tree import project
+    from test_queued_runs import Rig
+
+    source = tmp_path / "source"
+    source.mkdir()
+    rig = Rig(source)
+    try:
+        project(source)
+        monkeypatch.setattr(Scheduler, "_make_snapshot", REAL_MAKE_SNAPSHOT)
+        monkeypatch.setattr(rig.scheduler, "_checkout_dir", tmp_path / "private")
+        rig.scheduler.set_runs(
+            {"gate": ("bash", "./scripts/check.sh")}, gate_path="/does-not-exist"
+        )
+        rig.set_level("ok")
+        with pytest.raises(runs.RunRefused) as refused:
+            asyncio.run(rig.scheduler.start_run("alpha", "gate", "none"))
+        assert str(refused.value) == "gate required tool unavailable: uv"
+        assert not rig.log.state.runs
+    finally:
+        rig.log.close()

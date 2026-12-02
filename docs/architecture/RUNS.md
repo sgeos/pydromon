@@ -1736,17 +1736,15 @@ in 0.449 seconds. This observation excludes metadata preparation and depends on
 machine load and the tree contents. It is not a performance guarantee.
 
 
-Snapshot gates receive a fixed environment containing only `PATH`, `HOME`,
-`TMPDIR`, `LC_ALL`, `UV_PYTHON` and `UV_PYTHON_DOWNLOADS`. The home and temporary
-directory are private to the run. The interpreter is selected by the daemon and
-Python downloads are disabled. The search path uses fixed system installation
-directories. No caller environment variable is inherited. In particular,
-`PYTEST_ADDOPTS`, `PYTHONPATH`, Python startup settings and uv configuration
-variables supplied through the environment cannot redirect the run. The receipt
-records the sorted comma separated `environment_names`, never their values.
-The chosen interpreter, its installed site customizations, executables on that
-fixed search path and system tool configuration remain trusted external inputs.
-This environment is not a filesystem sandbox.
+Snapshot gates receive only `PATH`, `HOME`, `TMPDIR`, `LC_ALL`, `UV_PYTHON`,
+`UV_PYTHON_DOWNLOADS` and `UV_CACHE_DIR`. The home and temporary directory are
+private to the run. The interpreter is selected by the daemon and Python downloads
+are disabled. Tool lookup and cache selection follow the operator environment as
+described below. Python startup settings and test selection variables are not
+inherited. The receipt records sorted comma separated `environment_names` and the
+filtered `path_directories`. Cache locations are not recorded. The interpreter,
+its installed site customizations, selected tools and cache remain trusted external
+inputs. This environment is not a filesystem sandbox.
 
 After the supervisor ends, the daemon computes the snapshot manifest again on
 its worker before cleanup and records the result in the end receipt note.
@@ -1863,3 +1861,21 @@ identity this receipt does not attest. The configuration digest covers the run
 registry rather than all daemon settings. Startup loads the current file even
 when the log holds an old run. The registry change refusal applies to reloads in
 the running daemon, rather than to operator edits while it is stopped.
+
+
+## Snapshot tool lookup and cache
+
+Snapshot gates derive PATH from the daemon environment. The operator can override it
+with the string `runs.gate_path` in the project file. Filtering preserves order and
+removes relative entries, absent directories and directories within any configured
+line workdir, additional writable root or snapshot. Links are resolved before the
+comparison. Receipts record the resulting directories beside the environment names.
+The check.sh preflight requires uv, git and shellcheck and refuses a missing tool
+with a fixed reason naming only the tool.
+
+The private HOME does not select the uv cache. UV_CACHE_DIR explicitly preserves the
+daemon environment value or selects the daemon user's platform default. Linux also
+honours XDG_CACHE_HOME. This trusts the daemon user's cache contents and installed
+tools. Gates already execute with that user's authority outside line sandboxes.
+Directory filtering is an observation before launch and does not prevent later tool
+replacement by another process with that authority.

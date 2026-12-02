@@ -1,0 +1,1 @@
+Record the filtered daemon gate PATH directories with snapshot run receipts.

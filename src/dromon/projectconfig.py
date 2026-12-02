@@ -136,6 +136,7 @@ RUN_KEYS: Final = frozenset(
         "parameters",
         "slot_lease",
         "queue_max_age_seconds",
+        "gate_path",
     }
 )
 REF_KEYS: Final = frozenset({"patterns"})
@@ -158,6 +159,7 @@ class RunTables:
     """**Round 17, item 1.** The lease a run waits behind, or ``None``."""
     queue_max_age_seconds: int = DEFAULT_QUEUE_MAX_AGE_SECONDS
     """**Review of 883c00f, finding 1.** The longest a queued run waits."""
+    gate_path: str | None = None
     policies: dict[str, RunPolicy] = field(default_factory=dict[str, RunPolicy])
 
 
@@ -526,6 +528,7 @@ class ProjectConfig:
     )
     """**Task of 2026-11-05, item 3.** The parameters a line supplies, by command
     and name, for the commands that declare any."""
+    run_gate_path: str | None = None
     run_slot_lease: str | None = None
     """**Round 17, item 1.** The declared lease that holds a line's run in the queue
     while another line has it, the project's gate slot, or ``None`` for none."""
@@ -800,6 +803,7 @@ class _Reader:
             lease_ttl_seconds=lease_ttl,
             run_commands=run_tables.commands,
             run_policies=run_tables.policies,
+            run_gate_path=run_tables.gate_path,
             run_commit_commands=run_tables.commit_commands,
             run_commit_refs=run_tables.commit_refs,
             run_parameters=run_tables.parameters,
@@ -958,8 +962,17 @@ class _Reader:
                     )
                 names[key] = tuple(sorted(set(cast(list[str], items))))
             policies[name] = RunPolicy(names["lines"], names["roles"])
+        gate_path = document.get("gate_path")
+        if gate_path is not None and (
+            not isinstance(gate_path, str)
+            or len(gate_path) > 16384
+            or any(ord(char) < 32 for char in gate_path)
+        ):
+            raise self.fail(
+                "runs.gate_path", "must be a PATH string of at most 16384 characters"
+            )
         return RunTables(
-            commands, commit_commands, found, parameters, slot, age, policies
+            commands, commit_commands, found, parameters, slot, age, gate_path, policies
         )
 
     def run_parameters(

@@ -6,6 +6,9 @@ source tree. This is a capture interval, not an atomic filesystem transaction.
 """
 
 import hashlib
+import shutil
+import sys
+from collections.abc import Mapping, Sequence
 import os
 import stat
 import time
@@ -153,14 +156,60 @@ def prepare(
         raise
 
 
-def environment(tree: Path, interpreter: dict[str, str]) -> dict[str, str]:
-    """Fixed gate environment with no inherited Python or tool configuration."""
+def environment(
+    tree: Path,
+    interpreter: dict[str, str],
+    *,
+    daemon_environment: Mapping[str, str] | None = None,
+    writable_roots: Sequence[Path] = (),
+    gate_path: str | None = None,
+) -> dict[str, str]:
+    """Keep operator tool locations without inheriting line tool configuration.
+
+    Cache contents and tools outside writable roots are trusted daemon-user state.
+    Resolving links rejects aliases into a writable root. This is a start-time
+    observation and does not prevent another process replacing tools afterwards.
+    """
     home = tree.parent / "home"
     temporary = tree.parent / "tmp"
     home.mkdir(mode=0o700, exist_ok=True)
     temporary.mkdir(mode=0o700, exist_ok=True)
+    source = os.environ if daemon_environment is None else daemon_environment
+    roots = [str(root.resolve()).casefold() for root in (tree, *writable_roots)]
+    directories: list[str] = []
+    for entry in (source.get("PATH", "") if gate_path is None else gate_path).split(
+        os.pathsep
+    ):
+        candidate = Path(entry)
+        if not candidate.is_absolute() or any(ord(char) < 32 for char in entry):
+            continue
+        try:
+            resolved = candidate.resolve(strict=True)
+            if not resolved.is_dir() or any(
+                os.path.commonpath([str(resolved).casefold(), root]) == root
+                for root in roots
+            ):
+                continue
+        except (OSError, RuntimeError):
+            continue
+        if str(resolved) not in directories:
+            directories.append(str(resolved))
+    if len(os.pathsep.join(directories)) > 16384:
+        raise SnapshotRefused("gate PATH exceeds receipt bound")
+    cache = source.get("UV_CACHE_DIR")
+    if not cache:
+        user_home = Path(source.get("HOME", str(Path.home())))
+        if sys.platform == "darwin":
+            cache = str(user_home / "Library/Caches/uv")
+        else:
+            cache = str(
+                Path(source.get("XDG_CACHE_HOME", str(user_home / ".cache"))) / "uv"
+            )
+    if not Path(cache).is_absolute():
+        raise SnapshotRefused("gate cache directory must be absolute")
     return {
-        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "PATH": os.pathsep.join(directories),
+        "UV_CACHE_DIR": cache,
         "HOME": str(home),
         "TMPDIR": str(temporary),
         "LC_ALL": "C",
@@ -182,3 +231,12 @@ def integrity(tree: Path, expected: str) -> str:
         return "unchanged" if observed.digest == expected else "changed"
     except (SnapshotRefused, OSError):
         return "unverifiable"
+
+
+def check_tools(argv: Sequence[str], environment: Mapping[str, str]) -> None:
+    """Refuse a check.sh gate before launch with fixed tool names only."""
+    if any(Path(argument).name == "check.sh" for argument in argv):
+        for tool in ("uv", "git", "shellcheck"):
+            resolved = shutil.which(tool, path=environment["PATH"])
+            if resolved is None:
+                raise SnapshotRefused(f"gate required tool unavailable: {tool}")

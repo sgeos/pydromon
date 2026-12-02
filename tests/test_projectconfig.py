@@ -532,3 +532,11 @@ def test_config_refuses_a_disclosure_list_it_cannot_read(
     captured = capsys.readouterr()
     assert "is valid" not in captured.out
     assert "absent.txt cannot be read" in captured.err
+
+
+def test_gate_path_override_is_operator_project_configuration() -> None:
+    config = parse('version = 1\n[runs]\ngate_path = "/opt/local/bin:/usr/bin"\n')
+    assert config.run_gate_path == "/opt/local/bin:/usr/bin"
+    for bad in ("[]", "1", '"bad\\npath"'):
+        with pytest.raises(ConfigFileError):
+            parse(f"version = 1\n[runs]\ngate_path = {bad}\n")

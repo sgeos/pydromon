@@ -2466,8 +2466,15 @@ class RunStarted:
     snapshot: str | None = None
     snapshot_digest: str | None = None
     environment_names: str | None = None
+    path_directories: str | None = None
 
     def __post_init__(self) -> None:
+        if self.path_directories is not None:
+            check_text("path_directories", self.path_directories, 16384)
+            if any(
+                not part.startswith("/") for part in self.path_directories.split(":")
+            ):
+                raise InvalidField("path_directories must hold absolute directories")
         if self.environment_names is not None:
             check_text("environment_names", self.environment_names, 512)
             names = self.environment_names.split(",")

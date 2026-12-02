@@ -358,6 +358,7 @@ SCENARIO: tuple[Event, ...] = (
         snapshot="/private/gate-input",
         snapshot_digest="f" * 64,
         environment_names="HOME,PATH",
+        path_directories="/usr/bin:/bin",
         authorization="runs.policies.gate:role:core",
         config_digest="e" * 64,
         execution_dir="/work/tmp/worktrees/core",
