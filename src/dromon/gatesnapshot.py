@@ -13,6 +13,8 @@ from collections.abc import Mapping, Sequence
 import os
 import stat
 import time
+import tempfile
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -157,6 +159,54 @@ def prepare(
         raise
 
 
+def temporary_directory(parent: Path) -> Path:
+    """Use a short private directory even when the snapshot lives deep in HOME.
+
+    The private checkout keeps only its unpredictable basename for recovery.
+    The command has the daemon user's authority, as with the checkout itself.
+    """
+    from dromon import commitruns
+
+    marker = parent / "gate-tmp"
+    try:
+        descriptor = os.open(marker, FLAGS | os.O_NONBLOCK)
+    except FileNotFoundError:
+        created = Path(tempfile.mkdtemp(prefix="dg-", dir="/tmp"))  # noqa: S108
+        try:
+            with marker.open("x") as output:
+                output.write(created.name)
+        except BaseException:
+            shutil.rmtree(created)
+            raise
+        return created
+    with os.fdopen(descriptor) as source:
+        info = os.fstat(source.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_size > 63
+        ):
+            raise SnapshotRefused("gate temporary directory record is invalid")
+        name = source.read(64)
+    if re.fullmatch(r"dg-[a-z0-9_]{8}", name) is None:
+        raise SnapshotRefused("gate temporary directory name is invalid")
+    temporary = Path("/tmp") / name  # noqa: S108
+    commitruns._private_base(temporary)  # pyright: ignore[reportPrivateUsage]
+    return temporary
+
+
+def remove_temporary(parent: Path) -> None:
+    """Remove only the checked private directory recorded by this checkout."""
+    marker = parent / "gate-tmp"
+    if not os.path.lexists(marker):
+        return
+    temporary = temporary_directory(parent)
+    from dromon import commitruns
+
+    commitruns._remove_entry(temporary.parent.resolve(), temporary.name)  # pyright: ignore[reportPrivateUsage]
+    marker.unlink()
+
+
 def environment(
     tree: Path,
     interpreter: dict[str, str],
@@ -171,10 +221,9 @@ def environment(
     Resolving links rejects aliases into a writable root. This is a start-time
     observation and does not prevent another process replacing tools afterwards.
     """
-    home = tree.parent / "home"
-    temporary = tree.parent / "tmp"
+    home = tree.parent / "run-home"
+    temporary = temporary_directory(tree.parent)
     home.mkdir(mode=0o700, exist_ok=True)
-    temporary.mkdir(mode=0o700, exist_ok=True)
     source = os.environ if daemon_environment is None else daemon_environment
     roots: list[str] = []
     for root in (tree, *writable_roots):

@@ -514,3 +514,50 @@ def test_preflight_accepts_trusted_tool_targets(tmp_path: Path) -> None:
         executable.write_text("#!/bin/sh\nexit 0\n")
         executable.chmod(0o755)
     gatesnapshot.check_tools(("./scripts/check.sh",), {"PATH": str(tmp_path)})
+
+
+def test_short_private_temporary_directory_and_cleanup(tmp_path: Path) -> None:
+    import os
+    import stat
+    from dromon import commitruns
+    from dromon.paths import project_paths, MAX_SOCKET_PATH_BYTES
+
+    base = tmp_path / "private"
+    run = base / "r-short"
+    tree = run / "input"
+    tree.mkdir(parents=True)
+    env = gatesnapshot.environment(tree, {})
+    temporary = Path(env["TMPDIR"])
+    try:
+        assert temporary.parent == Path("/tmp")  # noqa: S108
+        assert stat.S_IMODE(temporary.stat().st_mode) == 0o700
+        assert temporary.stat().st_uid == os.getuid()
+        runtime = temporary / "drr12345678" / "run"
+        assert (
+            len(os.fsencode(project_paths(tree, runtime).socket))
+            <= MAX_SOCKET_PATH_BYTES
+        )
+        assert gatesnapshot.environment(tree, {})["TMPDIR"] == str(temporary)
+        commitruns.remove_checkout(base, "r-short")
+        assert not temporary.exists()
+    finally:
+        if temporary.exists():
+            gatesnapshot.remove_temporary(run)
+
+
+def test_temporary_directory_rejects_link(tmp_path: Path) -> None:
+    import shutil
+
+    temporary = gatesnapshot.temporary_directory(tmp_path)
+    temporary.rmdir()
+    target = tmp_path / "target"
+    target.mkdir()
+    temporary.symlink_to(target, target_is_directory=True)
+    try:
+        from dromon import commitruns
+
+        with pytest.raises(commitruns.CommitRefused):
+            gatesnapshot.temporary_directory(tmp_path)
+    finally:
+        temporary.unlink()
+        shutil.rmtree(target)
