@@ -85,3 +85,42 @@ def open_log(path: Path) -> int:
     except BaseException:
         os.close(descriptor)
         raise
+
+
+def open_output(
+    path: str | Path,
+    *,
+    mode: int = 0o600,
+    append: bool = False,
+    dir_fd: int | None = None,
+) -> int:
+    """Validate the opened inode before truncation or append.
+
+    Refuse pre-existing aliases, symbolic links, special files and foreign owners.
+    This is not a defence against a concurrent writer in the protected directory.
+    The caller owns the returned descriptor. No existing permissions are changed.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    if append:
+        flags |= os.O_APPEND
+    descriptor = os.open(path, flags, mode, dir_fd=dir_fd)
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_uid != os.geteuid()
+        ):
+            raise OSError("output requires an owned singly linked regular file")
+        if not append:
+            os.ftruncate(descriptor, 0)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def write_output_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+    """Write generated text through the same checked output boundary."""
+    with os.fdopen(open_output(path), "w", encoding=encoding) as output:
+        output.write(text)

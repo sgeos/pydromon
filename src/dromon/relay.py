@@ -472,7 +472,7 @@ class FileRelay:
         try:
             descriptor = os.open(self._path, flags, 0o600)
         except OSError as error:
-            raise RelayError(f"the notice file could not be opened: {error}") from error
+            raise RelayError("the notice file could not be opened") from error
         try:
             found = os.fstat(descriptor)
             if found.st_nlink > 1:
@@ -491,9 +491,7 @@ class FileRelay:
                 written += os.write(descriptor, line[written:])
             os.fsync(descriptor)
         except OSError as error:
-            raise RelayError(
-                f"the notice file could not be written: {error}"
-            ) from error
+            raise RelayError("the notice file could not be written") from error
         finally:
             os.close(descriptor)
 

@@ -46,6 +46,8 @@ from typing import Any, Final, cast
 from claude_agent_sdk import SdkMcpTool
 
 from dromon import capabilities
+from dromon.privatefiles import write_output_text
+
 from dromon.activity import ActivityKind, Observer, ignore
 from dromon.driver import (
     TOOL_RESULT,
@@ -272,14 +274,14 @@ def write_configuration(
 ) -> Path | None:
     """Write the turn's configuration into ``directory`` and return the plugin
     directory, or ``None`` when the line has no tools to serve."""
-    (directory / "cli-config.json").write_text(json.dumps(cli_config(tools)))
+    write_output_text(directory / "cli-config.json", json.dumps(cli_config(tools)))
     if not tools or not bridge:
         return None
     plugin = directory / "plugin"
     for relative, document in plugin_files(bridge).items():
         path = plugin / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(document))
+        write_output_text(path, json.dumps(document))
     return plugin
 
 

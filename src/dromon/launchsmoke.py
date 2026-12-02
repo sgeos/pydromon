@@ -78,6 +78,8 @@ from dromon import (
     pi,
     spawn,
 )
+from dromon.privatefiles import write_output_text
+
 from dromon.processes import TreeReadFailure, TreeRow
 
 KINDS: Final = (
@@ -178,7 +180,7 @@ class SmokeReport:
 
 def _write_stand_in(directory: Path, name: str) -> Path:
     path = directory / name
-    path.write_text(STAND_IN)
+    write_output_text(path, STAND_IN)
     path.chmod(stat.S_IRWXU)
     return path
 

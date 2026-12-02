@@ -129,6 +129,8 @@ from pathlib import Path
 from typing import Final, cast
 
 from dromon import spawn
+from dromon.privatefiles import open_output
+
 from dromon.modulecommand import module_command
 from dromon.processes import (
     LAUNCHER_NAMES,
@@ -1513,9 +1515,7 @@ def _write_private(target: Path, document: Mapping[str, object]) -> Path | None:
     whatever ``target`` held."""
     partial = target.with_name(f"{target.name}.part")
     try:
-        descriptor = os.open(
-            partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600
-        )
+        descriptor = open_output(partial)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             json.dump(document, handle)
         partial.replace(target)

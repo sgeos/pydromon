@@ -1263,3 +1263,42 @@ def test_file_relay_refuses_existing_hardlink_alias(tmp_path: Path) -> None:
         FileRelay(destination, [protected]).forward(notice())
     assert outside.read_bytes() == b"sentinel"
     assert destination.read_bytes() == b"sentinel"
+
+
+def test_relay_checks_open_descriptor_after_name_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"sentinel")
+    outside.chmod(0o600)
+    sink = tmp_path / "sink"
+    os.link(outside, sink)
+    original = os.open
+
+    def swapped(
+        path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        descriptor = original(path, flags, mode, dir_fd=dir_fd)
+        if path == sink:
+            sink.rename(tmp_path / "held-alias")
+            sink.write_bytes(b"replacement")
+            sink.chmod(0o600)
+        return descriptor
+
+    monkeypatch.setattr(os, "open", swapped)
+    with pytest.raises(RelayError, match="^the output file has multiple links$"):
+        FileRelay(sink, [tmp_path]).forward(notice())
+    assert outside.read_bytes() == b"sentinel"
+
+
+@pytest.mark.parametrize("code", [2, 21, 40])
+def test_relay_open_refusals_name_no_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    def refused(*args: object, **kwargs: object) -> int:
+        del args, kwargs
+        raise OSError(code, "synthetic refusal", "/private-example")
+
+    monkeypatch.setattr(os, "open", refused)
+    with pytest.raises(RelayError, match="^the notice file could not be opened$"):
+        FileRelay(tmp_path / "sink", [tmp_path]).forward(notice())

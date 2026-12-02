@@ -10,6 +10,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Final
 
+from dromon.privatefiles import open_output
+
 from dromon.paths import ProjectPaths, ensure_private_dir
 from dromon.protocol import (
     MAX_LINE_BYTES,
@@ -120,7 +122,7 @@ def start(
         )
     ensure_private_dir(paths.state_dir)
     ensure_private_dir(paths.runtime_dir)
-    output = os.open(paths.daemon_output, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    output = open_output(paths.daemon_output, append=True)
     null = os.open(os.devnull, os.O_RDONLY)
     argv = [
         sys.executable,

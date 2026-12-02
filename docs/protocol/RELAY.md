@@ -228,3 +228,10 @@ A notice is untrusted evidence of delivery content, not current question or hold
 state and not human attention. The governor sends its bounded digests as ordinary
 durable harness mail through its own operator relay. Existing acceptance and retry
 semantics apply. [Governor observation](GOVERNOR.md) specifies gaps and bounds.
+
+A file relay refuses a destination whose opened descriptor has more than one
+hard link. A benign second name, including a hard-linked backup or a rotation
+that temporarily keeps two names, therefore stops delivery and leaves notices
+pending. Removing the alias allows a later retry. The descriptor checks reject
+pre-existing aliases and do not defend against a concurrent actor with write
+access to the protected directory. Open failures use fixed reasons without paths.
