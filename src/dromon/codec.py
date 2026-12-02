@@ -302,6 +302,8 @@ KIND_FIELDS: Final[dict[str, tuple[str, ...]]] = {
         "dirty_paths",
         "admitted_by",
         "content",
+        "snapshot",
+        "snapshot_digest",
     ),
     "run_ended": (
         "run_id",
@@ -471,6 +473,8 @@ OMITTED_WHEN_NULL: Final[dict[str, tuple[str, ...]]] = {
         "dirty_paths",
         "admitted_by",
         "content",
+        "snapshot",
+        "snapshot_digest",
     ),
     "run_ended": ("output_tail", "coverage"),
     "run_queued": ("content",),
@@ -895,6 +899,8 @@ def _to_wire(event: Event) -> tuple[str, dict[str, object]]:
                 "dirty_paths": event.dirty_paths,
                 "admitted_by": event.admitted_by,
                 "content": event.content,
+                "snapshot": event.snapshot,
+                "snapshot_digest": event.snapshot_digest,
             }
         case RunEnded():
             return "run_ended", {
@@ -1326,6 +1332,8 @@ def _from_wire(kind: str, data: dict[str, object]) -> Event:
                 _optional_int(data, "dirty_paths"),
                 _optional_str(data, "admitted_by"),
                 _optional_str(data, "content"),
+                _optional_str(data, "snapshot"),
+                _optional_str(data, "snapshot_digest"),
             )
         case "run_ended":
             return RunEnded(

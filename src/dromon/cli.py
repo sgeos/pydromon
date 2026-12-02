@@ -2494,6 +2494,18 @@ def _run_status(
             for detail in _run_details(view):
                 print(f"  {detail}")
         return exits.OK
+    history = result.get("queue_history")
+    if isinstance(history, list):
+        for item in cast(list[object], history):
+            if isinstance(item, dict):
+                entry = cast(dict[str, object], item)
+                print(
+                    f"queue {entry.get('queue_id')} {entry.get('state')},"
+                    f" commit {entry.get('workdir_commit')},"
+                    f" content {entry.get('content')},"
+                    f" became {entry.get('run_id')}, reason {entry.get('reason')},"
+                    f" retargeted from {entry.get('retargeted_from')}"
+                )
     queued = result.get("queued")
     waiting = [
         cast(dict[str, object], entry)
@@ -2538,7 +2550,10 @@ def _queued_row(entry: dict[str, object]) -> str:
     return (
         f"{entry.get('queue_id')} {entry.get('command')}{where} by"
         f" {entry.get('line_id')}, position {entry.get('position')} of"
-        f" {entry.get('of')}, queued at {entry.get('queued_at')}, {why}"
+        f" {entry.get('of')}, queued at {entry.get('queued_at')}, {why}."
+        f" State {entry.get('state', 'queued')}, worktree commit"
+        f" {entry.get('workdir_commit') or 'unknown'}, content digest"
+        f" {entry.get('content') or 'unknown'}"
     )
 
 
@@ -2600,6 +2615,8 @@ def _receipt_details(view: dict[str, object]) -> list[str]:
     digest of it, who admitted the run while the status deferred runs, and the counts of
     the output's final line, which are the output's own claim."""
     details: list[str] = []
+    if view.get("snapshot_digest") is not None:
+        details.append(f"snapshot SHA-256: {view['snapshot_digest']}")
     commit, worktree_commit = view.get("commit"), view.get("workdir_commit")
     if commit is not None:
         details.append(f"tested: commit {commit}, checked out by the daemon, clean")

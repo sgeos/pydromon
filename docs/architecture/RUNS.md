@@ -1670,3 +1670,64 @@ The external `core.excludesFile` is set to the null device, so a user ignore fil
 or a repository setting that points outside the checkout cannot hide new files.
 Committing a previously untracked file with identical bytes and mode preserves the
 content. Ignored files and edits concurrent with hashing remain outside this guarantee.
+
+
+### Queued source identity
+
+The line tool `run_status` and the client `dromon run status` show the state
+`queued`, the recorded working directory commit and the recorded content digest
+for each waiting entry. A commit command also shows its explicit target commit.
+The structured client answer uses `workdir_commit` and `content` with null when
+unknown. The text renders those values as `unknown`. These are identities recorded
+when the entry was queued or last retargeted. They do not certify an immutable
+snapshot or identify files as they change during execution.
+
+This projection adds no events and survives replay through the existing queue
+records. The queue size and wait reason bounds still apply. The response reserve
+test includes the additional fields at their maximum lengths. Completed and dropped entries leave the active projection. The last four dequeued
+entries remain in `queue_history`, with their outcome, reason, source identity and
+resulting run identifier. The most recent retarget records the previous commit.
+These bounded projections replay from the log and survive restart. Earlier history
+remains in the event log. The list deliberately bounds retention rather than
+loading the whole log on every status call.
+
+
+### Working tree gate snapshots
+
+A supervised working tree run captures tracked files and nonignored untracked
+regular files into a private directory before releasing its supervisor. A queued
+run captures when it starts, rather than when it enters the queue. The source
+worktree and index are not changed. Later source edits and commits do not change
+these copied inputs. Ignored environments and caches are not copied. The gate
+creates its own environment through its declared command.
+
+The receipt records `snapshot` and `snapshot_digest`. The digest is SHA-256 over a
+versioned manifest of sorted path bytes, executable mode, file size and copied
+file bytes. Each integer has a fixed width and names are length prefixed. The
+line and client receipts display it. Old receipts without these fields retain
+their prior meaning. The content comparison uses the copied tree rather than
+source bytes read before capture. Snapshot directories follow the existing
+private checkout cleanup lifecycle, including loss and cancellation.
+
+Capture permits at most 100000 files and 256 mebibytes of file bytes, with a shared
+30 second deadline for listing and copying. Listings also have the existing
+128 mebibyte byte bound. Private repository metadata preparation uses the existing
+bounded Git subprocess runner, with at most four calls of 60 seconds plus bounded
+reaping. The metadata clone uses shared immutable Git objects and does not check
+out a second copy of the input files. Object storage and refs remain repository
+metadata rather than part of the input digest. A source object store removed or
+pruned during execution can therefore break Git operations in the private tree.
+
+Symbolic links and special files are refused, including links in parent paths.
+Missing tracked files stay absent. A file whose size or modification metadata
+changes while read is refused. Capture is a finite interval rather than an atomic
+filesystem transaction across files. Concurrent writers can produce a combination
+of individually stable file versions. The digest identifies that exact combination.
+A caller requiring one instant across files must quiesce writers before starting.
+The copy is isolated from source edits, rather than a confinement of the gate
+process. Gate commands run with daemon authority and can modify their own inputs
+or read external paths. Such external inputs are outside this digest.
+
+A local capture of this repository on 2026-12-01 copied 536 files and 10520769 bytes
+in 0.449 seconds. This observation excludes metadata preparation and depends on
+machine load and the tree contents. It is not a performance guarantee.

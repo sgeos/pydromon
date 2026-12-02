@@ -1,0 +1,166 @@
+"""Snapshot bytes stay independent of subsequent source edits."""
+
+from pathlib import Path
+
+import pytest
+
+from dromon import gatesnapshot, spawn
+from dromon.scheduler import Scheduler
+
+REAL_MAKE_SNAPSHOT = Scheduler._make_snapshot  # pyright: ignore[reportPrivateUsage]
+
+pytestmark = pytest.mark.real_git_status
+
+
+def source_at(root: Path) -> Path:
+    source = root / "source"
+    source.mkdir()
+    spawn.run(["git", "init", "-q", str(source)], check=True, timeout=20)
+    (source / "tracked").write_text("original")
+    (source / ".gitignore").write_text("ignored\n")
+    spawn.run(["git", "-C", str(source), "add", "."], check=True, timeout=20)
+    return source
+
+
+def test_copy_covers_untracked_and_preserves_index(tmp_path: Path) -> None:
+    source = source_at(tmp_path)
+    (source / "new").write_text("new input")
+    (source / "ignored").write_text("cache")
+    index = (source / ".git/index").read_bytes()
+    target = tmp_path / "snapshot"
+    result = gatesnapshot.capture(source, target)
+    assert result.files == 3
+    assert result.bytes == sum(p.stat().st_size for p in target.iterdir())
+    assert (source / ".git/index").read_bytes() == index
+    assert not (target / "ignored").exists()
+    (source / "tracked").write_text("later")
+    (source / "new").unlink()
+    assert (target / "tracked").read_text() == "original"
+    assert (target / "new").read_text() == "new input"
+
+
+def test_digest_depends_on_copied_bytes(tmp_path: Path) -> None:
+    source = source_at(tmp_path)
+    first = gatesnapshot.capture(source, tmp_path / "one")
+    second = gatesnapshot.capture(source, tmp_path / "two")
+    assert first.digest == second.digest
+    (source / "tracked").write_text("changed")
+    assert gatesnapshot.capture(source, tmp_path / "three").digest != first.digest
+
+
+def test_link_is_refused(tmp_path: Path) -> None:
+    source = source_at(tmp_path)
+    (source / "link").symlink_to(source / "tracked")
+    with pytest.raises(gatesnapshot.SnapshotRefused):
+        gatesnapshot.capture(source, tmp_path / "snapshot")
+
+
+def test_byte_bound_refuses_large_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = source_at(tmp_path)
+    monkeypatch.setattr(gatesnapshot, "MAX_BYTES", 1)
+    with pytest.raises(gatesnapshot.SnapshotRefused, match="byte bound"):
+        gatesnapshot.capture(source, tmp_path / "snapshot")
+
+
+def test_prepared_git_tree_runs_independently(tmp_path: Path) -> None:
+    import sys
+
+    from test_queue_same_tree import project
+    from test_run_tree import git
+
+    source = project(tmp_path / "source")
+    (source / "new.py").write_text("print('snapshot input')\n")
+    head = git(source, "rev-parse", "HEAD").strip()
+    tree, captured = gatesnapshot.prepare(tmp_path / "private", "r-copy", source, head)
+    (source / "new.py").write_text("raise RuntimeError('moving source')\n")
+    observed = spawn.run(
+        [sys.executable, "new.py"],
+        cwd=tree,
+        capture_output=True,
+        check=True,
+        timeout=20,
+    )
+    assert observed.stdout == b"snapshot input\n"
+    assert git(tree, "rev-parse", "HEAD").strip() == head
+    assert captured.files == 7
+
+
+def test_file_count_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = source_at(tmp_path)
+    monkeypatch.setattr(gatesnapshot, "MAX_FILES", 1)
+    with pytest.raises((gatesnapshot.SnapshotRefused, ValueError)):
+        gatesnapshot.capture(source, tmp_path / "snapshot")
+
+
+def test_time_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = source_at(tmp_path)
+    monkeypatch.setattr(gatesnapshot, "SECONDS", 0.0)
+    with pytest.raises(gatesnapshot.SnapshotRefused, match="time bound"):
+        gatesnapshot.capture(source, tmp_path / "snapshot")
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_scheduler_runs_the_start_time_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queued: bool
+) -> None:
+    import asyncio
+    import sys
+
+    from dromon.model import RunStarted
+    from test_queue_same_tree import project
+    from test_queued_runs import Rig
+
+    source = tmp_path / "source"
+    source.mkdir()
+    rig = Rig(source)
+    try:
+        project(source)
+        monkeypatch.setattr(Scheduler, "_make_snapshot", REAL_MAKE_SNAPSHOT)
+        monkeypatch.setattr(rig.scheduler, "_checkout_dir", tmp_path / "private")
+        rig.scheduler.set_runs(
+            {
+                "gate": (
+                    sys.executable,
+                    "-c",
+                    "from pathlib import Path; print(Path('new').read_text())",
+                )
+            },
+            slot_lease="slot",
+        )
+        (source / "new").write_text("queued input")
+        if queued:
+            rig.queue("alpha")
+        (source / "new").write_text("start input")
+        rig.set_level("ok")
+        if queued:
+            rig.advance()
+            started = next(iter(rig.log.state.runs.values())).started
+        else:
+            started = asyncio.run(rig.scheduler.start_run("alpha", "gate", "none"))
+        assert isinstance(started, RunStarted)
+        assert started.snapshot is not None
+        assert started.snapshot_digest is not None
+        (source / "new").write_text("later input")
+        assert (Path(started.snapshot) / "new").read_text() == "start input"
+        rig.finish(started.run_id)
+        assert "start input" in (source / started.output_file).read_text()
+        if queued:
+            history = rig.log.state.queue_ends
+            assert next(iter(history.values())).run_id == started.run_id
+    finally:
+        rig.log.close()
+
+
+def test_refused_prepare_removes_private_copy(tmp_path: Path) -> None:
+    from test_queue_same_tree import project
+    from test_run_tree import git
+
+    source = project(tmp_path / "source")
+    (source / "link").symlink_to(source / "a.txt")
+    head = git(source, "rev-parse", "HEAD").strip()
+    base = tmp_path / "private"
+    with pytest.raises(gatesnapshot.SnapshotRefused):
+        gatesnapshot.prepare(base, "r-refused", source, head)
+    assert not (base / "r-refused").exists()

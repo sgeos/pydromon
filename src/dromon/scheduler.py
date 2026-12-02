@@ -140,6 +140,7 @@ from typing import (
 
 from claude_agent_sdk import SdkMcpTool
 
+from dromon import gatesnapshot
 from dromon import spawn
 from dromon.activity import ActivityKind, ActivityLog, Observer, ignore
 from dromon import disclosure, disclosurecheck
@@ -6160,7 +6161,9 @@ class Scheduler:
         on = "" if entry.commit is None else f" on commit {entry.commit}"
         return (
             f"queued run {entry.queue_id} of {entry.command}{on}, position"
-            f" {position} of {len(order)}, queued at {entry.queued_at}. {why}"
+            f" {position} of {len(order)}, queued at {entry.queued_at}. {why}."
+            f" State queued, worktree commit {entry.workdir_commit or 'unknown'},"
+            f" content digest {entry.content or 'unknown'}"
         )
 
     def _enqueue_run(
@@ -6548,6 +6551,13 @@ class Scheduler:
         head = None if commit is not None else read_head_commit(workdir)
         if head is not None and COMMIT_PATTERN.fullmatch(head) is None:
             head = None
+        snapshot_digest = None
+        if commit is None:
+            command_dir, captured = await self._make_snapshot(run_id, workdir, head)
+            if command_dir != workdir:
+                snapshot_digest = captured.digest
+                tree = snapshot_digest
+                content = await asyncio.to_thread(_content_or_none, command_dir)
         if checkout is not None:
             # A fresh private home, so the commit's code finds none of the
             # operator's settings, credentials or caches by its home. It is not a
@@ -6587,19 +6597,21 @@ class Scheduler:
                     launched.process_started,
                     format_due(self._wall_clock()),
                     commit,
-                    None if command_dir is None else str(command_dir),
+                    None if checkout is None else str(checkout.tree),
                     tree,
                     head,
                     dirty,
                     start.admitted_by,
                     content,
+                    str(command_dir) if snapshot_digest is not None else None,
+                    snapshot_digest,
                 )
                 self._log.append(started)
             except BaseException:
                 await self._end_run_child(launched.child)
                 raise
         except BaseException:
-            if checkout is not None:
+            if checkout is not None or snapshot_digest is not None:
                 self._tidy_pending = True
             raise
         finally:
@@ -6648,6 +6660,28 @@ class Scheduler:
 
         task.add_done_callback(done)
         await asyncio.shield(task)
+
+    async def _make_snapshot(
+        self, run_id: str, source: Path, head: str | None
+    ) -> tuple[Path, gatesnapshot.Snapshot]:
+        base = self._checkout_dir
+        if base is None or head is None:
+            raise runs.RunRefused(
+                "a gate snapshot needs private storage and readable HEAD"
+            )
+        self._checkouts_starting.add(run_id)
+        try:
+            return await self._commit_worker.run(
+                lambda: gatesnapshot.prepare(base, run_id, source, head)
+            )
+        except BaseException as error:
+            self._checkouts_starting.discard(run_id)
+            self._tidy_pending = True
+            if isinstance(
+                error, (gatesnapshot.SnapshotRefused, commitruns.CommitRefused)
+            ):
+                raise runs.RunRefused(f"gate snapshot refused: {error}") from error
+            raise
 
     async def _make_checkout(
         self, line_id: str, command: str, run_id: str, commit: str
@@ -6795,6 +6829,14 @@ class Scheduler:
         waiting = self._queued_of(line_id)
         queue_text = "" if waiting is None else f"\n{self._queue_line(waiting)}"
         queue_text += f"\n{self._start_words(line_id)}"
+        for item in self._queue_history_views():
+            if item["line_id"] == line_id:
+                queue_text += (
+                    f"\nQueued run {item['queue_id']} {item['state']},"
+                    f" commit {item['workdir_commit']}, content {item['content']},"
+                    f" became {item['run_id']}, reason {item['reason']},"
+                    f" retargeted from {item['retargeted_from']}"
+                )
         if not found:
             return (
                 f"no runs yet, so previous is none. Declared commands: {declared}"
@@ -6959,9 +7001,35 @@ class Scheduler:
         return {
             "runs": [view for _, view in chosen],
             "queued": self._queued_views(),
+            "queue_history": self._queue_history_views(),
             "total": total,
             "left_out": total - len(chosen),
         }
+
+    def _queue_history_views(self) -> list[dict[str, object]]:
+        state = self._state()
+        views: list[dict[str, object]] = []
+        for queue_id, entry in state.queue_history.items():
+            ended = state.queue_ends[queue_id]
+            retarget = state.queue_retargets.get(queue_id)
+            views.append(
+                {
+                    "queue_id": queue_id,
+                    "line_id": entry.line_id,
+                    "command": entry.command,
+                    "commit": entry.commit,
+                    "workdir_commit": entry.workdir_commit,
+                    "content": entry.content,
+                    "state": ended.outcome.value,
+                    "run_id": ended.run_id,
+                    "reason": _clip_text(ended.reason, 512),
+                    "retargeted_from": None
+                    if retarget is None
+                    else retarget.from_commit,
+                    "retargeted_to": None if retarget is None else retarget.to_commit,
+                }
+            )
+        return views
 
     def _queued_views(self) -> list[dict[str, object]]:
         """The runs that wait in the queue, in their order, at most ``MAX_QUEUED_RUNS``
@@ -6978,6 +7046,14 @@ class Scheduler:
                     "line_id": entry.line_id,
                     "command": entry.command,
                     "commit": entry.commit,
+                    "workdir_commit": entry.workdir_commit,
+                    "content": entry.content,
+                    "state": "queued",
+                    "retargeted_from": (
+                        None
+                        if entry.queue_id not in self._state().queue_retargets
+                        else self._state().queue_retargets[entry.queue_id].from_commit
+                    ),
                     "queued_at": entry.queued_at,
                     "position": position,
                     "of": len(entries),
@@ -7230,7 +7306,7 @@ class Scheduler:
         event = RunCleared(run_id, cause, operator_id, format_due(self._wall_clock()))
         self._log.append(event)
         cleared = self._state().runs[run_id]
-        if cleared.started.checkout is not None:
+        if cleared.started.checkout is not None or cleared.started.snapshot is not None:
             self._tidy_pending = True
         self._note_run_holder(cleared, f"Run cleared: {_run_line(cleared)}")
         return event
@@ -7255,7 +7331,7 @@ class Scheduler:
         )
         self._run_children.pop(finding.run_id, None)
         ended = self._state().runs[finding.run_id]
-        if ended.started.checkout is not None:
+        if ended.started.checkout is not None or ended.started.snapshot is not None:
             self._tidy_pending = True
         text = f"Run ended: {_run_line(ended)}{_run_tail(ended)}"
         waiting = self._withdraw_run_wakes(finding.run_id)
@@ -17740,6 +17816,8 @@ def _run_view(
         "previous": started.previous,
         "commit": started.commit,
         "checkout": started.checkout,
+        "snapshot": started.snapshot,
+        "snapshot_digest": started.snapshot_digest,
         "tree": started.tree,
         "workdir_commit": started.workdir_commit,
         "dirty_paths": started.dirty_paths,
@@ -17923,6 +18001,8 @@ def _run_line(run: Run) -> str:
         f" {started.line_id}, started {started.started_at}, output"
         f" {started.output_file} in {started.workdir}"
     )
+    if started.snapshot_digest is not None:
+        head += f", private snapshot SHA-256 {started.snapshot_digest}"
     ended = run.ended
     if ended is None:
         return f"{head}, still running as process {started.pid}"
