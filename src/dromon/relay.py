@@ -513,13 +513,13 @@ def sink_refusal(path: Path, state_runtime_dirs: Sequence[Path]) -> str | None:
     parent = Path(os.path.realpath(path.parent))
     real = parent / path.name
     if not parent.is_dir():
-        return f"the notice file's directory {path.parent} does not exist"
+        return "the notice file's directory does not exist"
     if not any(
         _encloses(Path(os.path.realpath(directory)), real)
         for directory in state_runtime_dirs
     ):
         return (
-            f"the notice file {path} must lie under a Dromon protected state or"
+            "the notice file must lie under a Dromon protected state or"
             " runtime directory, which every enabled engine sandbox denies to lines"
         )
     return None

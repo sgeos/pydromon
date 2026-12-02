@@ -14,7 +14,9 @@ from dromon import (
     cursor,
     launchsmoke,
     commitruns,
+    privatefiles,
 )
+from test_teacher import FakeOllama, teacher as fake_teacher
 from dromon.model import RunStatus, State
 from dromon.paths import ProjectPaths
 from test_role_scratch import World, TREE
@@ -34,7 +36,9 @@ def test_scratch_does_not_truncate_outside_alias(tmp_path: Path) -> None:
         scratch.mkdir(exist_ok=True)
         outside = tmp_path / "outside"
         alias(scratch / "alias", outside)
-        with pytest.raises(LineToolRefused):
+        with pytest.raises(
+            LineToolRefused, match="output safety.*cannot safely open the output file"
+        ):
             world.scheduler.write_scratch_file("alpha", "alias", "replacement")
         assert outside.read_bytes() == b"sentinel"
     finally:
@@ -84,6 +88,77 @@ def test_output_refuses_existing_hardlink(
         monkeypatch.setattr(teacher.spawn, "start", no_process)
         with pytest.raises(OSError):
             teacher._start_detached(["synthetic"], {}, target)  # pyright: ignore[reportPrivateUsage]
+    assert outside.read_bytes() == b"sentinel"
+
+
+def test_output_append_preserves_both_writes(tmp_path: Path) -> None:
+    target = tmp_path / "output"
+    for data in (b"first", b"second"):
+        with os.fdopen(privatefiles.open_output(target, append=True), "wb") as output:
+            output.write(data)
+    assert target.read_bytes() == b"firstsecond"
+
+
+def test_output_refuses_foreign_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "output"
+    target.write_bytes(b"sentinel")
+    real_fstat = os.fstat
+
+    def foreign_owner(descriptor: int) -> os.stat_result:
+        fields = list(real_fstat(descriptor))
+        fields[4] = os.geteuid() + 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "fstat", foreign_owner)
+    with pytest.raises(OSError, match="owned singly linked regular file"):
+        privatefiles.open_output(target)
+    assert target.read_bytes() == b"sentinel"
+
+
+def test_output_refuses_named_pipe(tmp_path: Path) -> None:
+    target = tmp_path / "pipe"
+    os.mkfifo(target)
+    # A reader permits the nonblocking writer open to reach the file-type check.
+    reader = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with pytest.raises(OSError, match="owned singly linked regular file"):
+            privatefiles.open_output(target)
+    finally:
+        os.close(reader)
+
+
+def test_output_refuses_symbolic_link(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"sentinel")
+    target = tmp_path / "output"
+    target.symlink_to(outside)
+    with pytest.raises(OSError):
+        privatefiles.open_output(target)
+    assert outside.read_bytes() == b"sentinel"
+
+
+def test_teacher_pid_refuses_existing_alias(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    runtime = tmp_path / "run"
+    runtime.mkdir()
+    alias(runtime / teacher.PID_FILE, outside)
+    fake = FakeOllama(running=False)
+    with pytest.raises(OSError, match="owned singly linked regular file"):
+        fake_teacher(fake, runtime).up()
+    assert len(fake.started) == 1
+    assert outside.read_bytes() == b"sentinel"
+
+
+@pytest.mark.parametrize("relative", list(cursor.plugin_files(("synthetic",))))
+def test_cursor_plugin_refuses_existing_alias(tmp_path: Path, relative: str) -> None:
+    outside = tmp_path / "outside"
+    target = tmp_path / "plugin" / relative
+    target.parent.mkdir(parents=True)
+    alias(target, outside)
+    with pytest.raises(OSError, match="owned singly linked regular file"):
+        cursor.write_configuration(tmp_path, ("synthetic",), ("synthetic",))
     assert outside.read_bytes() == b"sentinel"
 
 

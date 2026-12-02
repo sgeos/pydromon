@@ -919,12 +919,16 @@ def test_the_file_sink_must_be_under_a_protected_directory(tmp_path: Path) -> No
     protected = workdir / ".dromon"
     protected.mkdir()
     inside = workdir / "deep" / "notices.jsonl"
-    assert "protected state or runtime" in str(sink_refusal(inside, [protected]))
-    assert sink_refusal(protected / "notices.jsonl", [protected]) is None
-    assert "protected state or runtime" in str(
-        sink_refusal(tmp_path / "notices.jsonl", [protected])
+    outside_reason = (
+        "the notice file must lie under a Dromon protected state or"
+        " runtime directory, which every enabled engine sandbox denies to lines"
     )
-    assert "does not exist" in str(sink_refusal(tmp_path / "absent" / "n.jsonl", []))
+    assert sink_refusal(inside, [protected]) == outside_reason
+    assert sink_refusal(protected / "notices.jsonl", [protected]) is None
+    assert sink_refusal(tmp_path / "notices.jsonl", [protected]) == outside_reason
+    assert sink_refusal(tmp_path / "absent" / "n.jsonl", []) == (
+        "the notice file's directory does not exist"
+    )
     alias = tmp_path / "alias"
     alias.symlink_to(workdir)
     assert sink_refusal(alias / "notices.jsonl", []) is not None

@@ -9659,7 +9659,7 @@ class Scheduler:
                         "file target", f"{path} is a directory"
                     ) from error
                 raise _scratch_refused(
-                    "operating system", f"cannot write {path}: {error.strerror}"
+                    "output safety", "cannot safely open the output file"
                 ) from error
         finally:
             os.close(parent)
