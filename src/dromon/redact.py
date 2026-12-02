@@ -55,7 +55,7 @@ _PATTERNS: Final = (
         re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:]+:[^\s/@]+@"),
         rf"\1{MASK}@",
     ),
-    (re.compile(rf"(?i)(\b{_SECRET_NAME}=)[^\s&'\"]+"), rf"\1{MASK}"),
+    (re.compile(rf"(?i)(\b{_SECRET_NAME}\s*=\s*)[^\s&'\"]+"), rf"\1{MASK}"),
     (re.compile(rf"(?i)(--?{_SECRET_NAME})(\s+)(?!-)[^\s'\"]+"), rf"\1\2{MASK}"),
     (
         re.compile(rf"(?i)\b((?:{_SECRET_NAME}|[\w-]*cookie[\w-]*):\s*)[^\s'\"]+"),

@@ -14900,11 +14900,11 @@ class Scheduler:
         if reason is None or len(reason) > 65536:
             return None
         try:
+            # Preserve exact registered-secret masking before normalisation too.
             text = self._log.scrub_text(reason)
-            text = redact.mask(evidence.home_masked(text))
-            if self.discloses(text):
-                return None
             text = "".join(char if char.isprintable() else " " for char in text)
+            text = self._log.scrub_text(text)
+            text = redact.mask(evidence.home_masked(text))
             if self.discloses(text):
                 return None
             return text[:240] or None

@@ -676,3 +676,17 @@ def test_reported_reason_screen_sees_suffix_before_truncation(
     world.subtypes["alpha"] = "failed"
     world.turn()
     assert last_end(world).closing_reason is None
+
+
+@pytest.mark.parametrize("separator", ["\x1b", "\t", "\n", "\x00", "\u200b"])
+def test_control_separated_credential_is_masked(world: World, separator: str) -> None:
+    world.reason = f"token{separator}=unregistered-value"
+    world.subtypes["alpha"] = "failed"
+    world.turn()
+    end = last_end(world)
+    assert end.closing_reason is not None
+    assert "unregistered-value" not in encode(end)
+    assert "***" in end.closing_reason
+    line = world.log.state.lines["alpha"]
+    assert line.held_by is not None
+    assert "unregistered-value" not in world.log.state.messages[line.held_by].body

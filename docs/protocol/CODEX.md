@@ -828,8 +828,11 @@ sweep of the shared sessions directory would not satisfy that guarantee.
 ## Failed turn diagnostics
 
 A failed turn retains the engine error message as untrusted text. The scheduler
-masks credentials and home paths, screens the complete message before shortening
-it, removes control characters and screens the normalised text again. A screening
+normalises control characters before masking credentials and home paths, then
+screens the complete masked message before shortening it. Exact registered
+credentials are also scrubbed before normalisation. Pattern masking permits
+whitespace around a credential assignment separator. An arbitrary unknown secret
+cannot be guaranteed masked. A screening
 error withholds the diagnostic. Messages above 65536 characters are withheld whole.
 The existing closing_reason field stores at most 240 characters. Status and failure
 hold questions label this text as an untrusted engine diagnostic. Text is evidence
