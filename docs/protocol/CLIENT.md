@@ -674,3 +674,12 @@ The lifecycle and workdir access flags are described in
 supervised commands, leases, roles, agent policy and federation modes and peers.
 The gate groups skipped and deselected tests by reason and prints bounded examples
 and the number of further tests per group.
+
+## Governor reads
+
+**Fact.** `governor_status` takes no arguments. `governor_digest` takes only an
+optional `cursor` from the previous page. Both read the governor project itself
+and record no human attention. Four-project digest pages, fixed errors and source
+uncertainty are specified in [governor observation](GOVERNOR.md).
+The client exposes `dromon governor status` and `dromon governor digest`, with
+`--cursor` for digest continuation. They add no managed-project operation.

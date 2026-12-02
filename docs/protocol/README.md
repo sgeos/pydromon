@@ -26,3 +26,6 @@ Documents here describe behaviour and formats, never Python details.
 - [`ENGINES.md`](ENGINES.md), each engine's capabilities and minimum version as data, and the probe's recordings of the frames it exchanged, which tests replay through the real adapters. Draft.
 - [`RELAY.md`](RELAY.md), forwarding messages to operators through adapters for channels such as email or chat. Draft, version 1.
 - [`GOVERNOR_STATUS.md`](GOVERNOR_STATUS.md), the optional managed-side observation export and durable operator attention record. Draft, version 1. Governor collection remains unimplemented.
+
+- [Governor observation](GOVERNOR.md) specifies phase 1 allowlisted file collection,
+  bounded digests, attention uncertainty and read-only client commands.

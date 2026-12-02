@@ -868,3 +868,10 @@ Launch record inspection and pending peer mail retain bounded maintenance timers
 even with zero cadence. Tests that advance an injected clock must also provide an
 event to notify the scheduler of that change.
 This avoids spending processor time polling a clock that cannot advance itself.
+
+## Governor observation
+
+**Fact.** The optional restart-only `governor` table configures deterministic
+phase 1 observation in a project without model lines. Exact source allowlists,
+collection intervals, attention thresholds, quiet hours and the required outbound
+operator route are specified in [governor observation](GOVERNOR.md).

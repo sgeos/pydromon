@@ -76,6 +76,7 @@ from dromon.federation import (
 from dromon.gitssh import GitSshConfig, GitSshError, parse_git_ssh
 from dromon.relay import NO_RELAYS, RelayConfig, RelayConfigError, parse_relays
 from dromon.teacher import TeacherConfig, TeacherError, parse_teacher
+from dromon import governor as governor_observation
 from dromon.governorstatus import ExportError, StatusExport, parse_export
 
 CONFIG_FILE_NAME: Final = "dromon.toml"
@@ -105,6 +106,7 @@ TOP_KEYS: Final = frozenset(
         "relays",
         "operators",
         "governor_status_export",
+        "governor",
     }
 )
 DAEMON_KEYS: Final = frozenset(
@@ -537,6 +539,8 @@ class ProjectConfig:
     """The profile a client-created line on its engine takes, or ``None``."""
     governor_status_export: StatusExport | None = None
     """Optional managed observation export, never a governor command service."""
+    governor: governor_observation.Config | None = None
+    """Optional deterministic phase one observation, restart only."""
 
 
 def config_path(state_dir: Path) -> Path:
@@ -656,6 +660,10 @@ class _Reader:
             status_export = parse_export(top.get("governor_status_export"))
         except ExportError as error:
             raise self.fail("governor_status_export", str(error)) from error
+        try:
+            observation = governor_observation.parse_config(top.get("governor"))
+        except governor_observation.GovernorError as error:
+            raise self.fail("governor", str(error)) from error
         version = top.get("version")
         if type(version) is not int or version != FILE_VERSION:
             raise self.fail("version", f"must be {FILE_VERSION}, found {version!r}")
@@ -751,7 +759,23 @@ class _Reader:
             relays = parse_relays(top.get("relays"), top.get("operators"))
         except RelayConfigError as error:
             raise self.fail(error.key, error.reason) from error
+        if observation is not None:
+            if (
+                lines
+                or teacher is not None
+                or agents != AGENTS_OFF
+                or federation != parse_federation(None, None)
+            ):
+                raise self.fail(
+                    "governor",
+                    "phase 1 requires no lines, teacher, agents or federation",
+                )
+            if observation.destination not in relays.routes:
+                raise self.fail(
+                    "governor.destination", "must have an operator relay route"
+                )
         return ProjectConfig(
+            governor=observation,
             governor_status_export=status_export,
             operator=operator,
             tick_seconds=tick,

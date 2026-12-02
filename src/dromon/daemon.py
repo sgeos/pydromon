@@ -57,7 +57,7 @@ from OpenSSL.SSL import Context as OpenSSLContext
 from dromon.scheduler import StartCheckEngine, engine_config_refusal
 from dromon import __version__, exits, fleet, grok, peercred, registry, restart, runs
 from dromon import credentials, evidence, mcpstates, spawn, codex, redact
-from dromon import governorstatus
+from dromon import governor, governorstatus
 from dromon import proposals as proposal_store
 from dromon.federation import (
     MAX_OPEN_REMOTE_PEERS,
@@ -204,6 +204,9 @@ from dromon.model import (
     LineAddress,
     LineOverridden,
     Message,
+    MessageSent,
+    MessageKind,
+    HARNESS,
     OperatorAddress,
     QuestionStatus,
     RemoteAddress,
@@ -361,6 +364,11 @@ class Daemon:
     relayer: OperatorRelayer | None = field(default=None, init=False)
     """The operators' relayer, once ``serve`` has made it."""
     governor_export_error: str | None = field(default=None, init=False)
+    governor_collector: governor.Collector | None = field(default=None, init=False)
+    governor_view: dict[str, object] | None = field(default=None, init=False)
+    governor_pending: str | None = field(default=None, init=False)
+    governor_error: str | None = field(default=None, init=False)
+
     _watches: set["asyncio.Task[None]"] = field(
         default_factory=lambda: set[asyncio.Task[None]](), init=False, repr=False
     )
@@ -368,6 +376,22 @@ class Daemon:
 
     def __post_init__(self) -> None:
         self.scheduler.set_awaken_check(self.check_awaken_profile)
+        if self.project.governor is not None:
+            if self.log.state.lines or self.project.lines:
+                raise ProjectMismatch(
+                    "phase 1 governor requires a project without lines"
+                )
+            self.governor_collector = governor.Collector(self.project.governor)
+            for key, message in self.log.state.messages.items():
+                if (
+                    key.startswith("m-gov-")
+                    and message.sender == HARNESS
+                    and message.recipient
+                    == OperatorAddress(self.project.governor.destination)
+                    and not message.delivered
+                ):
+                    self.governor_pending = key
+                    break
 
     def check_awaken_profile(self, line_id: str) -> None:
         check_grok_profiles(
@@ -959,6 +983,39 @@ class Daemon:
                 )
             case Operation.PING:
                 return Response(request.request_id, ok=True, result={})
+            case Operation.GOVERNOR_STATUS | Operation.GOVERNOR_DIGEST:
+                if request.operation == Operation.GOVERNOR_STATUS and request.args:
+                    return _refusal(
+                        request.request_id,
+                        ErrorCode.BAD_REQUEST,
+                        "governor status takes no arguments",
+                    )
+                if self.governor_collector is None:
+                    return _refusal(
+                        request.request_id, ErrorCode.REJECTED, "governor is disabled"
+                    )
+                result: dict[str, object] = self.governor_view or {
+                    "state": "unknown",
+                    "reason": "not_collected",
+                }
+                if request.operation == Operation.GOVERNOR_STATUS:
+                    result = {
+                        "enabled": True,
+                        "projects": len(self.governor_collector.config.projects),
+                        "pending": self.governor_pending,
+                        "error": self.governor_error,
+                        "collection": "not_collected"
+                        if self.governor_view is None
+                        else "available",
+                    }
+                else:
+                    try:
+                        result = governor.page(result, request.args)
+                    except governor.GovernorError as error:
+                        return _refusal(
+                            request.request_id, ErrorCode.BAD_REQUEST, str(error)
+                        )
+                return Response(request.request_id, ok=True, result=result)
             case Operation.STATUS:
                 key = request.args.get(CORRELATION_ARGUMENT)
                 if key is None:
@@ -1284,6 +1341,10 @@ class Daemon:
         return start_context(os.environ, self.line_secrets, (nonce, compared))
 
     def _create_line(self, args: dict[str, object]) -> dict[str, object]:
+        if self.project.governor is not None:
+            raise ProtocolError(
+                ErrorCode.REJECTED, "phase 1 governor cannot create model lines"
+            )
         texts = {
             key: value for key, value in args.items() if key not in ("config", "limits")
         }
@@ -2030,6 +2091,7 @@ class Daemon:
             "federation",
             "git_ssh",
             "governor_status_export",
+            "governor",
         )
         moved = [
             name
@@ -2435,6 +2497,54 @@ class Daemon:
             file=sys.stderr,
         )
         return mismatch
+
+    def publish_governor(self, now: datetime) -> None:
+        """Use durable normal operator mail. Failed relay delivery stays pending."""
+        collector = self.governor_collector
+        if collector is None:
+            return
+        if self.governor_pending is not None:
+            if self.log.message_delivery(self.governor_pending) is False:
+                return
+            self.governor_pending = None
+        key, body = governor.digest(collector.document(now))
+        if self.log.message_delivery(key) is not None:
+            return
+        if self.scheduler.discloses(body):
+            raise governor.GovernorError("digest disclosure refused")
+        self.log.append(
+            MessageSent(
+                key,
+                HARNESS,
+                OperatorAddress(collector.config.destination),
+                MessageKind.NOTE,
+                body,
+            )
+        )
+        self.governor_pending = key
+        self.scheduler.on_operator_mail()
+
+    async def collect_governor(self) -> None:
+        """One serial worker, bounded source reads and monotonic collection waits."""
+        collector = self.governor_collector
+        if collector is None:
+            await self.stop_requested.wait()
+            return
+        while not self.stop_requested.is_set():
+            try:
+                if self.log.start.verified in (VERIFY_PENDING, VERIFY_FAILED):
+                    self.governor_error = "state_unverified"
+                else:
+                    now = datetime.now(UTC)
+                    self.governor_view = await asyncio.to_thread(
+                        collector.collect_snapshot, now, time.monotonic()
+                    )
+                    self.publish_governor(now)
+                    self.governor_error = None
+            except (OSError, ValueError, LogError):
+                self.governor_error = "collection_or_delivery_failed"
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.stop_requested.wait(), timeout=1)
 
     def governor_status_payload(self) -> bytes | None:
         """Take one synchronous snapshot before handing bytes to the file worker."""
@@ -3434,10 +3544,14 @@ async def serve(daemon: Daemon) -> None:
     forwarding = asyncio.create_task(forwarder.run(daemon.stop_requested))
     relaying = asyncio.create_task(relayer.run(daemon.stop_requested))
     exporting = asyncio.create_task(daemon.export_governor_status())
+    collecting = asyncio.create_task(daemon.collect_governor())
     scheduling.add_done_callback(watch_task("scheduler", daemon.stop_requested))
     forwarding.add_done_callback(watch_task("forwarder", daemon.stop_requested))
     relaying.add_done_callback(watch_task("relayer", daemon.stop_requested))
     exporting.add_done_callback(watch_task("governor export", daemon.stop_requested))
+    collecting.add_done_callback(
+        watch_task("governor collector", daemon.stop_requested)
+    )
     # A start stuck past its bound dumps every thread's traceback here, from a timer
     # that does not need the interpreter lock. See ``spawn.watch_starts``.
     spawn.watch_starts(sys.stderr)
@@ -3469,6 +3583,8 @@ async def serve(daemon: Daemon) -> None:
             await relaying
         with contextlib.suppress(Exception):
             await exporting
+        with contextlib.suppress(Exception):
+            await collecting
         for listening in servers:
             listening.close()
         for writer in list(writers):
