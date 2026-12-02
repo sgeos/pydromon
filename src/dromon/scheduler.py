@@ -6850,7 +6850,7 @@ class Scheduler:
                 expanded = os.path.dirname(expanded[:index])
                 break
         found = Path(expanded)
-        return found if found.is_absolute() else workdir / found
+        return Path(os.path.abspath(found if found.is_absolute() else workdir / found))
 
     def _gate_writable_roots(self) -> list[Path]:
         """Exclude every configured line workdir and additional write grant."""
@@ -6858,16 +6858,23 @@ class Scheduler:
 
         roots = [Path("/tmp"), Path(tempfile.gettempdir())]  # noqa: S108
         state = self._state()
-        roots.extend(self._role_worktree(role.workdir) for role in state.roles.values())
+        project = Path.cwd() if self._root is None else self._root
+        roots.extend(
+            self._gate_grant_root(role.workdir, project)
+            for role in state.roles.values()
+        )
         for line_id in state.lines:
             config = self.effective_config(line_id)
-            roots.append(self._workdir_of(line_id))
-            roots.extend(Path(path) for path in config.writable_paths)
+            workdir = self._gate_grant_root(config.workdir or ".", project)
+            roots.append(workdir)
+            roots.extend(
+                self._gate_grant_root(path, project) for path in config.writable_paths
+            )
             if config.sandbox is not None:
                 filesystem = config.sandbox.document().get("filesystem", {})
                 if isinstance(filesystem, dict):
                     roots.extend(
-                        self._gate_grant_root(path, self._workdir_of(line_id))
+                        self._gate_grant_root(path, workdir)
                         for path in _sandbox_paths(
                             cast(dict[str, object], filesystem).get("allowWrite")
                         )
@@ -7733,7 +7740,12 @@ class Scheduler:
                     cast("dict[str, object] | None", arguments),
                     queue=True,
                 )
-            except (runs.RunRefused, EventRejected, ProcessRefused) as error:
+            except (
+                runs.RunRefused,
+                EventRejected,
+                ProcessRefused,
+                LineToolRefused,
+            ) as error:
                 return _tool_error(str(error))
             if isinstance(started, RunQueued):
                 return _tool_text(

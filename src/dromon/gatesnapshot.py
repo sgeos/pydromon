@@ -5,6 +5,7 @@ source links. The returned digest describes copied bytes rather than a moving
 source tree. This is a capture interval, not an atomic filesystem transaction.
 """
 
+import contextlib
 import hashlib
 import shutil
 import sys
@@ -175,7 +176,11 @@ def environment(
     home.mkdir(mode=0o700, exist_ok=True)
     temporary.mkdir(mode=0o700, exist_ok=True)
     source = os.environ if daemon_environment is None else daemon_environment
-    roots = [str(root.resolve()).casefold() for root in (tree, *writable_roots)]
+    roots: list[str] = []
+    for root in (tree, *writable_roots):
+        roots.append(str(root.absolute()).casefold())
+        with contextlib.suppress(OSError, RuntimeError):
+            roots.append(str(root.resolve()).casefold())
     directories: list[str] = []
     for entry in (source.get("PATH", "") if gate_path is None else gate_path).split(
         os.pathsep
