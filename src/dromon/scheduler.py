@@ -1328,6 +1328,9 @@ RESULT_FAILURES: Final[Mapping[str, FailureCause]] = {
     "max_turn_requests": FailureCause.LIMIT,
     "length": FailureCause.LIMIT,
     "refusal": FailureCause.REFUSED,
+    "provider_safety_refusal": FailureCause.REFUSED,
+    "context_limit": FailureCause.LIMIT,
+    "transport_failure": FailureCause.ENGINE_ERROR,
 }
 """**Round 15 follow-up of 2026-11-05.** The result subtypes a failed turn is known
 to report, each with its cause. The subtype is an engine's own word, so only one
@@ -14734,7 +14737,11 @@ class Scheduler:
                 ending += f", interrupted by its driver: {report.interrupted_for}"
             elif turn_outcome(report) == FAILED:
                 ending = f"failed: the engine ended the turn as {report.subtype}"
-                failure = reported_failure(report.subtype)
+                failure = reported_failure(
+                    report.failure_class
+                    if report.failure_class in RESULT_FAILURES
+                    else report.subtype
+                )
                 # Follow-up of 2026-11-01. A failure the engine reports without
                 # raising marks the line failed, as one it raises does here and as
                 # either does in a self-started turn. Unmarked, a line that mailed an
@@ -14889,6 +14896,22 @@ class Scheduler:
             return None
         return text[:240] or None
 
+    def _reported_reason(self, reason: str | None) -> str | None:
+        """Screen the whole diagnostic before truncating or normalising it."""
+        if reason is None or len(reason) > 65536:
+            return None
+        try:
+            # Preserve exact registered-secret masking before normalisation too.
+            text = self._log.scrub_text(reason)
+            text = "".join(char if char.isprintable() else " " for char in text)
+            text = self._log.scrub_text(text)
+            text = redact.mask(evidence.home_masked(text))
+            if self.discloses(text):
+                return None
+            return text[:240] or None
+        except Exception:  # noqa: BLE001
+            return None
+
     def _end_turn(
         self,
         line_id: str,
@@ -14911,6 +14934,8 @@ class Scheduler:
         closing_reason = (
             self._closing_reason(line_id, closing_error) if failed else None
         )
+        if failed and closing_error is None and report is not None:
+            closing_reason = self._reported_reason(report.failure_reason)
         if closing_error is not None and closing_reason is None and failure is not None:
             failure = (failure[0], None)
         recoverable = (
@@ -15671,6 +15696,11 @@ class Scheduler:
         line = self._state().lines.get(line_id)
         if line is None or line.held_by is not None:
             return
+        # Hold questions reach operator relays. Only fixed identifiers cross
+        # that boundary, never the diagnostic retained in status and the log event.
+        ending = "failed: " + failure_text(
+            (line.last_failure or FailureCause.UNKNOWN, line.last_failure_class)
+        )
         cut = (
             ending
             if len(ending) <= MAX_FAILURE_TEXT
@@ -16454,7 +16484,11 @@ class Scheduler:
                     ending += f", interrupted by its driver: {report.interrupted_for}"
                 elif turn_outcome(report) == FAILED:
                     ending = f"failed: the engine ended the turn as {report.subtype}"
-                    failure = reported_failure(report.subtype)
+                    failure = reported_failure(
+                        report.failure_class
+                        if report.failure_class in RESULT_FAILURES
+                        else report.subtype
+                    )
                     self._failed.add(line_id)
                     failed = True
         except asyncio.CancelledError:

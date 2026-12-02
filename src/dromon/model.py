@@ -937,8 +937,9 @@ class LineTurnEnded:
     and only where one exists."""
 
     closing_reason: str | None = None
-    """Credential-masked and disclosure-screened first exception line, at most
-    240 characters. Absent on old events or when screening withholds it."""
+    """Credential-masked and disclosure-screened exception or untrusted engine
+    reason, at most 240 characters. Absent on old events or when screening
+    withholds it."""
 
     recoverable: bool | None = None
     """A recorded failure that permits the next turn without a failure hold."""

@@ -823,3 +823,40 @@ home and incomplete writer inventory. No transcript was deleted, truncated,
 renamed or rotated. The proposal requires engine lifecycle support and explicit
 ownership before it can guarantee that live transcripts remain intact. An age
 sweep of the shared sessions directory would not satisfy that guarantee.
+
+
+## Failed turn diagnostics
+
+A failed turn retains the engine error message as untrusted text. The scheduler
+normalises control characters before masking credentials and home paths, then
+screens the complete masked message before shortening it. Exact registered
+credentials are also scrubbed before normalisation. Pattern masking permits
+whitespace around a credential assignment separator. An arbitrary unknown secret
+cannot be guaranteed masked. A screening
+error withholds the diagnostic. Messages above 65536 characters are withheld whole.
+The existing closing_reason field stores at most 240 characters. Status labels
+this text as an untrusted engine diagnostic. Failure hold questions and daemon
+log lines include only the fixed failure cause and class, because hold questions
+reach operator relays. They never quote the diagnostic. Text is evidence
+of what the provider stated and does not establish the cause independently.
+
+Known code and type identifiers select fixed classes. The content_filter,
+safety_refusal and policy_violation identifiers map to provider_safety_refusal.
+Known connection failures map to transport_failure and context window errors to
+context_limit. Unknown identifiers retain the generic failed class. Classification
+does not infer a safety refusal from message wording. Missing identifiers therefore
+cannot reliably distinguish an unclassified provider refusal from another failure.
+The turn/completed error object is the source. The adapter does not read transcripts.
+
+Fact. The adapter audit found that Claude Code retains the result subtype but its
+turn report drops the result error list. Cursor retains success or error and drops
+additional result diagnostics. Antigravity maps Agent Client Protocol stop reasons
+to result subtypes and can collapse refusal to error. Pi retains stopReason but
+does not copy errorMessage from assistant messages. Grok retains the stop reason,
+including refusal. These returned-result paths are unchanged by this Codex fix.
+Exceptions raised by these adapters already use the screened closing reason path.
+An exception diagnostic can differ from a provider error on a returned result.
+
+The event schema is unchanged. Existing closing_reason codec registration,
+credential classification and replay behavior apply. No state change or state pin
+is required because applying an event has the same meaning.

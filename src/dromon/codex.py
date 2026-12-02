@@ -1348,6 +1348,38 @@ def breakdown(value: object) -> dict[str, int]:
     }
 
 
+def turn_error(error: object) -> tuple[str | None, str | None]:
+    """Keep text untrusted and classify only explicit known codes, never prose.
+
+    Oversized messages are withheld whole before screening to avoid exposing a
+    secret prefix cut out of its context. The scheduler screens smaller messages.
+    """
+    if not isinstance(error, dict):
+        return None, None
+    data = cast(dict[str, object], error)
+    message = data.get("message")
+    reason = message if isinstance(message, str) and len(message) <= 65536 else None
+    if isinstance(message, str) and len(message) > 65536:
+        reason = "engine diagnostic withheld because it exceeds the size limit"
+    classes = {
+        "content_filter": "provider_safety_refusal",
+        "safety_refusal": "provider_safety_refusal",
+        "policy_violation": "provider_safety_refusal",
+        "model_context_window_exceeded": "context_limit",
+        "contextWindowExceeded": "context_limit",
+        "httpConnectionFailed": "transport_failure",
+        "responseStreamConnectionFailed": "transport_failure",
+        "responseStreamDisconnected": "transport_failure",
+    }
+    kind = data.get("codexErrorInfo")
+    if isinstance(kind, dict):
+        kind = next(iter(cast(dict[str, object], kind)), None)
+    for candidate in (data.get("code"), data.get("type"), kind):
+        if isinstance(candidate, str) and candidate in classes:
+            return reason, classes[candidate]
+    return reason, None
+
+
 @dataclass(slots=True)
 class _Turn:
     text: list[str] = field(default_factory=list[str])
@@ -1359,6 +1391,8 @@ class _Turn:
     turn that did not complete as a plan limit rather than as a failure."""
     turn_id: str | None = None
     status: str = ""
+    failure_reason: str | None = None
+    failure_class: str | None = None
     interrupt_sent: bool = False
     """Whether Dromon already sent this turn's single interrupt request."""
     refused_items: set[str] = field(default_factory=set[str])
@@ -1865,6 +1899,8 @@ class CodexLine:
             compaction=None if compaction is None else compaction[0],
             compaction_usage=None if compaction is None else turn_usage(compaction[1]),
             usage_note=CODEX_USAGE_NOTE,
+            failure_reason=turn.failure_reason if subtype != "success" else None,
+            failure_class=turn.failure_class if subtype != "success" else None,
         )
 
     # The protocol.
@@ -2037,6 +2073,7 @@ class CodexLine:
                 )
             completed = cast(dict[str, Any], params.get("turn") or {})
             turn.status = str(completed.get("status") or "")
+            turn.failure_reason, turn.failure_class = turn_error(completed.get("error"))
             turn.limit = turn.limit or usage_limit(completed.get("error"))
         elif method == "error" and self._this_thread(params):
             turn.limit = turn.limit or usage_limit(params.get("error"))
