@@ -785,3 +785,41 @@ Fact from code inspection. Other command-line overrides set feature scalars,
 environment variables. Dromon generates no other server table. Inference. Those
 other overrides have no demonstrated instance of this transport-layer defect.
 Their engine-specific merge semantics remain an external compatibility assumption.
+
+## Transcript storage and retention
+
+Fact from installed package inspection on 2026-12-01. The installed Codex package
+reports version 0.171.0. Its executable names rollout writers, rollout paths,
+writer locks and archived sessions. A bounded filename-only sample of the local
+user Codex directory found rollout JSON Lines files under `~/.codex/sessions`
+with three date-directory levels. No transcript contents were read. The sample
+does not establish the mapping of any particular line to a rollout file.
+
+Fact from Dromon code inspection. Dromon excludes `CODEX_HOME` from the engine
+environment and does not select a per-line transcript directory. It stores a
+thread identifier and tools fingerprint. Kept sessions reuse their app-server
+and resumed sessions use `thread/resume` with that identifier. `excludeTurns`
+reduces the response Dromon receives and does not request deletion of history.
+Dromon has no byte limit, transcript rotation, archival or retention policy.
+Closing an app-server does not request deletion of its thread. Compaction does
+not establish a bound on persisted rollout size.
+
+Inference. A kept or repeatedly resumed thread can accumulate persisted history
+without a bound enforced by Dromon. Installed binary strings alone do not prove
+whether this Codex build has internal compression or pruning limits. Neither the
+reported multi-gigabyte file nor a live append experiment was verified here.
+The exact active rollout path and all external writers remain unknown to Dromon.
+
+Proposal. Use a per-line ownership index of engine-reported rollout identities,
+a configurable byte budget and a durable live-writer registry before retention.
+At a safe turn boundary, a thread exceeding its budget would close and start a
+new thread with the line's existing mailbox, brief and files. Delete old files
+only after all owners release the thread and the engine confirms no writer.
+A grace period or file age alone is not proof of inactivity. Rotation must also
+handle resumed threads, crashed writers and another daemon sharing the same home.
+
+Inference. Automatic deletion is not a small safe change under the current shared
+home and incomplete writer inventory. No transcript was deleted, truncated,
+renamed or rotated. The proposal requires engine lifecycle support and explicit
+ownership before it can guarantee that live transcripts remain intact. An age
+sweep of the shared sessions directory would not satisfy that guarantee.

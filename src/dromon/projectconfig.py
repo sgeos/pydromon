@@ -77,6 +77,7 @@ from dromon.federation import (
 from dromon.gitssh import GitSshConfig, GitSshError, parse_git_ssh
 from dromon.relay import NO_RELAYS, RelayConfig, RelayConfigError, parse_relays
 from dromon.teacher import TeacherConfig, TeacherError, parse_teacher
+from dromon.governorstatus import ExportError, StatusExport, parse_export
 
 CONFIG_FILE_NAME: Final = "dromon.toml"
 FILE_VERSION: Final = 1
@@ -104,6 +105,7 @@ TOP_KEYS: Final = frozenset(
         "roles",
         "relays",
         "operators",
+        "governor_status_export",
     }
 )
 DAEMON_KEYS: Final = frozenset(
@@ -537,6 +539,8 @@ class ProjectConfig:
     default, so operators' mail waits for a client as before."""
     default_profile: DefaultProfile | None = None
     """The profile a client-created line on its engine takes, or ``None``."""
+    governor_status_export: StatusExport | None = None
+    """Optional managed observation export, never a governor command service."""
 
 
 def config_path(state_dir: Path) -> Path:
@@ -652,6 +656,10 @@ class _Reader:
 
     def project(self, document: dict[str, object]) -> ProjectConfig:
         top = self.table(document, "", TOP_KEYS)
+        try:
+            status_export = parse_export(top.get("governor_status_export"))
+        except ExportError as error:
+            raise self.fail("governor_status_export", str(error)) from error
         version = top.get("version")
         if type(version) is not int or version != FILE_VERSION:
             raise self.fail("version", f"must be {FILE_VERSION}, found {version!r}")
@@ -748,6 +756,7 @@ class _Reader:
         except RelayConfigError as error:
             raise self.fail(error.key, error.reason) from error
         return ProjectConfig(
+            governor_status_export=status_export,
             operator=operator,
             tick_seconds=tick,
             limits=limits,

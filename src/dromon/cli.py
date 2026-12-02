@@ -15,6 +15,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from collections.abc import Callable, Coroutine, Mapping, Sequence
@@ -23,6 +24,7 @@ from pathlib import Path
 from typing import Final, cast
 
 import dromon
+from dromon import checknotes
 from dromon import spawn
 from dromon import __version__, buildinputs, exits, fleet, land, registry, restart, runs
 from dromon import cilog, syncenv
@@ -591,6 +593,30 @@ def _preflight(
     show_output: bool = False,
     diagnostic_terms: Sequence[str] = (),
 ) -> str | None:
+    if not show_output:
+        return _preflight_run(argv, runtime_dir, environment)
+    with tempfile.TemporaryFile() as notes:
+        chosen = dict(os.environ if environment is None else environment)
+        chosen[checknotes.VARIABLE] = str(notes.fileno())
+        return _preflight_run(
+            argv,
+            runtime_dir,
+            chosen,
+            show_output=True,
+            diagnostic_terms=diagnostic_terms,
+            notes_fd=notes.fileno(),
+        )
+
+
+def _preflight_run(
+    argv: Sequence[str],
+    runtime_dir: Path | None = None,
+    environment: Mapping[str, str] | None = None,
+    *,
+    show_output: bool = False,
+    diagnostic_terms: Sequence[str] = (),
+    notes_fd: int | None = None,
+) -> str | None:
     """Why the installed daemon would not start, or ``None``. A restart whose
     successor refuses to start leaves no daemon running, so this is checked before
     the old daemon is asked to stop. The reason is the daemon's own, its lines that
@@ -602,6 +628,7 @@ def _preflight(
     try:
         done = spawn.run(
             list(argv),
+            pass_fds=() if notes_fd is None else (notes_fd,),
             capture_output=True,
             text=True,
             timeout=PREFLIGHT_TIMEOUT_SECONDS,
@@ -614,26 +641,24 @@ def _preflight(
         return "startup_timeout" if show_output else str(error)
     except OSError as error:
         return "engine_io_failed" if show_output else str(error)
+    if notes_fd is not None:
+        os.lseek(notes_fd, 0, os.SEEK_SET)
+        raw_notes = os.read(notes_fd, 65537)
+        notes = raw_notes.decode("utf-8", errors="replace")
+        if len(raw_notes) > 65536:
+            notes = "dromond: engine check diagnostic withheld"
+        for line in notes.splitlines():
+            print(
+                line
+                if _engine_check_safe(line, diagnostic_terms)
+                else "dromond: engine check diagnostic withheld",
+                file=sys.stderr,
+            )
     if show_output:
-        # Treat child output as untrusted too, including output from older daemon
-        # versions. Only fixed result records cross this diagnostic boundary.
-        pattern = (
-            r"dromond: line [A-Za-z0-9_-]+ engine [a-z0-9-]+ "
-            r"(?:passed|failed: (?:startup_timeout|engine_refused|"
-            r"engine_io_failed|engine_start_failed)|not checkable: "
-            r"no no-prompt startup check; skipped without refusing restart)"
-            r"|dromond: line [A-Za-z0-9_-]+ skipped because it is "
-            r"(?:retired|hibernated)"
-        )
-        for line in ((done.stdout or "") + "\n" + (done.stderr or "")).splitlines():
-            if not line.strip():
-                continue
-            if re.fullmatch(pattern, line) and _engine_check_safe(
-                line, diagnostic_terms
-            ):
-                print(line, file=sys.stderr)
-            else:
-                print("dromond: engine check diagnostic withheld", file=sys.stderr)
+        # Results and ordinary notes come exclusively from the descriptor.
+        # Standard streams cannot establish authorship, even with a known prefix.
+        if (done.stdout or "").strip() or (done.stderr or "").strip():
+            print("dromond: engine check diagnostic withheld", file=sys.stderr)
         return (
             None
             if done.returncode == 0

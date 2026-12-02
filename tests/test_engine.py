@@ -1496,3 +1496,19 @@ def test_the_probe_recording_still_reaches_the_tail() -> None:
     assert kept.stderr is not None
     kept.stderr("Error: one")
     assert seen == ["Error: one"] and tail.text() == "Error: one"
+
+
+def test_session_title_notification_is_quiet(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    session = Scripted(
+        [
+            init(),
+            SystemMessage(
+                subtype="session_title_changed", data={"title": "synthetic title"}
+            ),
+            result(),
+        ]
+    )
+    assert run(line(session)).subtype == "success"
+    assert "unhandled" not in capsys.readouterr().err

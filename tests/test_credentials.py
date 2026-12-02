@@ -268,6 +268,7 @@ def test_every_event_class_is_classified_as_scrubbed_or_without_free_text() -> N
         "MessageReturned": "identifiers",
         "MessageUnconfirmed": "identifiers",
         "OperatorRegistered": "an identifier",
+        "OperatorInputRecorded": "a fixed action enumeration and canonical timestamp",
         "OwnershipChanged": "identifiers and times",
         "PeerDeclared": "operator configuration",
         "PeerKeyed": "an identifier and a digest",

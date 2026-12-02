@@ -351,6 +351,11 @@ class EventLog:
         return self._times
 
     @property
+    def last_operator_input(self) -> str | None:
+        """Bounded metadata read without copying the complete project state."""
+        return self._state.last_operator_input
+
+    @property
     def last_seq(self) -> int:
         """The sequence number of the newest event, or 0 for an empty log."""
         return self._last_seq

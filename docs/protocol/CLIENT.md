@@ -1,5 +1,9 @@
 # Client Protocol
 
+**Fact.** From 2026-12-01, `status` also returns `governor_status_export` with
+`enabled` and `error`, as [GOVERNOR_STATUS.md](GOVERNOR_STATUS.md) specifies.
+This reports managed file export only. Governor client commands remain unimplemented.
+
 > **Navigation**: [Protocol](./README.md) | [Documentation Root](../README.md)
 
 **Status.** Draft, protocol version 1, written on 2026-10-25 for roadmap task 3.

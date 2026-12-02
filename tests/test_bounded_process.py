@@ -301,14 +301,23 @@ def test_the_bounded_process_gives_what_the_modules_that_start_children_use() ->
         assert hasattr(bounded, name) or name in {"pid", "stdin", "stdout", "stderr"}
 
 
-def test_the_pipe_to_a_child_that_exited_is_closed_though_a_descendant_holds_it() -> (
-    None
-):
+@pytest.mark.parametrize("exit_before_connect", [False, True])
+def test_the_pipe_to_a_child_that_exited_is_closed_though_a_descendant_holds_it(
+    monkeypatch: pytest.MonkeyPatch, exit_before_connect: bool
+) -> None:
     """Found by the gate of 2026-11-18, as a ``ResourceWarning`` from the collection of
     a writer that a launch smoke check never closed. A launcher's harness holds the
     pipe after the launcher has gone, so the pipe does not close by itself, and the
     writer must be closed when the child exits."""
     program = "sleep 5 <&0 & exit 0"
+    connect = spawn.BoundedProcess.connect
+
+    async def delayed_connect(self: spawn.BoundedProcess, limit: int) -> None:
+        if exit_before_connect:
+            await asyncio.wait_for(self.wait(), 30)
+        await connect(self, limit)
+
+    monkeypatch.setattr(spawn.BoundedProcess, "connect", delayed_connect)
 
     async def scenario() -> tuple[bool, int]:
         process = await spawn.subprocess_exec(
