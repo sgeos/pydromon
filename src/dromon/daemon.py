@@ -47,7 +47,7 @@ import time
 import traceback
 from datetime import UTC, datetime
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Final, Protocol, cast
 
@@ -55,6 +55,7 @@ from claude_agent_sdk import SdkMcpTool
 from OpenSSL.SSL import Context as OpenSSLContext
 
 from dromon.scheduler import StartCheckEngine, engine_config_refusal
+from dromon import checknotes
 from dromon import __version__, exits, fleet, grok, peercred, registry, restart, runs
 from dromon import credentials, evidence, mcpstates, spawn, codex, redact
 from dromon import governor, governorstatus
@@ -192,6 +193,7 @@ from dromon.model import (
     PeerKeyed,
     PeerOpened,
     ProjectOverridden,
+    RunRegistryReloaded,
     format_due,
     OperatorInputRecorded,
     AgentAccess,
@@ -429,9 +431,7 @@ class Daemon:
                 Scope.PROJECT, self.log.state.project_overrides
             )
             for reason in skipped:
-                print(
-                    f"dromond: a project override is skipped: {reason}", file=sys.stderr
-                )
+                checknotes.note(f"dromond: a project override is skipped: {reason}")
         return project_layers(
             self.project, self.command_line, overrides, self.project_file_present
         )
@@ -444,9 +444,7 @@ class Daemon:
         try:
             values = project_values(self.project_layers())
         except (ValueError, InvalidField) as error:
-            print(
-                f"dromond: the project overrides are skipped: {error}", file=sys.stderr
-            )
+            checknotes.note(f"dromond: the project overrides are skipped: {error}")
             values = project_values(self.project_layers({}))
         self.scheduler.set_project(
             values.limits, values.operator, values.tick_seconds, values.wake_every_ticks
@@ -794,10 +792,7 @@ class Daemon:
         else:
             peer_id = identify(self.log.state, args["token"])
         if peer_id is None:
-            print(
-                f"dromond: refused a peer's hello, announced as {name}",
-                file=sys.stderr,
-            )
+            checknotes.note(f"dromond: refused a peer's hello, announced as {name}")
             return _refusal(request.request_id, ErrorCode.REJECTED, PEER_REFUSED)
         session.peer_id = peer_id
         session.registered = registered
@@ -829,10 +824,9 @@ class Daemon:
             return None
         if len(federation.open_remote(state)) >= MAX_OPEN_REMOTE_PEERS:
             # Refused before anything is recorded, finding F1 of the round 12 review.
-            print(
+            checknotes.note(
                 f"dromond: refused a new remote key, since {MAX_OPEN_REMOTE_PEERS}"
-                " undeclared keys are recorded already",
-                file=sys.stderr,
+                " undeclared keys are recorded already"
             )
             return None
         self.log.append(PeerOpened(pin, SCOPE_REMOTE, format_due(datetime.now(UTC))))
@@ -907,9 +901,8 @@ class Daemon:
         except EventRejected as error:
             # The receiver's checks run before the append, so this is a fault here,
             # reported as transient rather than as a refusal the peer would keep.
-            print(
-                f"dromond: a delivery from peer {peer_id} was not recorded: {error}",
-                file=sys.stderr,
+            checknotes.note(
+                f"dromond: a delivery from peer {peer_id} was not recorded: {error}"
             )
             return _refusal(
                 request.request_id,
@@ -1313,6 +1306,7 @@ class Daemon:
         except (
             InvalidField,
             EventRejected,
+            runs.RunRefused,
             restart.RestartRefused,
             DriverError,
             ConfigError,
@@ -2079,6 +2073,52 @@ class Daemon:
         )
         return {"scope": "project", **_landed(found, value is not None)}
 
+    def _set_run_registry(
+        self, config: ProjectConfig, *, check_only: bool = False
+    ) -> None:
+        self.scheduler.set_runs(
+            config.run_commands,
+            config.run_commit_commands,
+            config.run_commit_refs,
+            config.run_parameters,
+            config.run_slot_lease,
+            config.run_queue_max_age_seconds,
+            policies=config.run_policies,
+            check_only=check_only,
+        )
+
+    def _reload_runs(self, config: ProjectConfig, operator: str) -> dict[str, object]:
+        from dromon.runregistry import fingerprint
+
+        self._set_run_registry(config, check_only=True)
+        before = self.scheduler.run_config_digest()
+        after = fingerprint(
+            config.run_commands,
+            config.run_commit_commands,
+            config.run_commit_refs,
+            config.run_parameters,
+            config.run_slot_lease,
+            config.run_queue_max_age_seconds,
+            config.run_policies,
+        )
+        self.scheduler.ensure_operator(operator)
+        self.log.append(
+            RunRegistryReloaded(operator, before, after, self.scheduler.wall_due())
+        )
+        self._set_run_registry(config)
+        self.project = replace(
+            self.project,
+            run_commands=config.run_commands,
+            run_commit_commands=config.run_commit_commands,
+            run_commit_refs=config.run_commit_refs,
+            run_parameters=config.run_parameters,
+            run_slot_lease=config.run_slot_lease,
+            run_queue_max_age_seconds=config.run_queue_max_age_seconds,
+            run_policies=config.run_policies,
+        )
+        self.scheduler.kick_run_queue()
+        return {"runs_digest": after, "operator": operator}
+
     def _reload_project(self, args: dict[str, object]) -> dict[str, object]:
         """Read the project file again and apply its lines, limits and wake policy.
 
@@ -2088,11 +2128,28 @@ class Daemon:
         socket were built from them, and the daemon must restart to apply it.
         A refused reload changes nothing.
         """
-        if args:
-            raise ProtocolError(ErrorCode.BAD_REQUEST, "reload_project takes nothing")
+        if args and set(args) != {"runs_only", "operator"}:
+            raise ProtocolError(
+                ErrorCode.BAD_REQUEST, "reload_project takes runs_only and operator"
+            )
+        runs_only = args.get("runs_only", False)
+        if type(runs_only) is not bool:
+            raise ProtocolError(ErrorCode.BAD_REQUEST, "runs_only must be boolean")
         file = config_path(self.paths.state_dir)
         present = file.exists()
         config = load(file, self.paths.root) if present else ProjectConfig()
+        if runs_only:
+            operator = args.get("operator")
+            if (
+                runs_only is not True
+                or not isinstance(operator, str)
+                or ID_PATTERN.fullmatch(operator) is None
+            ):
+                raise ProtocolError(
+                    ErrorCode.BAD_REQUEST,
+                    "runs_only must be true and operator an identifier",
+                )
+            return self._reload_runs(config, operator)
         check_sandboxes(config, self.paths)
         try:
             check_engines(config)
@@ -2131,6 +2188,7 @@ class Daemon:
         terms = project_terms(config, self.paths)
         check_lines_sandboxed(config, self.log, self.scheduler)
         check_grok_profiles(config, self.paths, self.scheduler, self.registry_dir)
+        self._set_run_registry(config, check_only=True)
         for line_id in sorted(set(self.project.lines) - set(config.lines)):
             if line_id in self.log.state.lines:
                 self.scheduler.set_line_policy(line_id, None, None)
@@ -2147,14 +2205,7 @@ class Daemon:
         self.scheduler.set_machine_status(machine_status_path(config, self.paths))
         self.scheduler.set_session_name(config.session_name)
         self.scheduler.set_leases(config.lease_names, config.lease_ttl_seconds)
-        self.scheduler.set_runs(
-            config.run_commands,
-            config.run_commit_commands,
-            config.run_commit_refs,
-            config.run_parameters,
-            config.run_slot_lease,
-            config.run_queue_max_age_seconds,
-        )
+        self._reload_runs(config, self.scheduler.default_operator.operator_id)
         self.project = config
         self.project_file_present = present
         self.apply_project_values()
@@ -2443,7 +2494,7 @@ class Daemon:
             outcome = self.scheduler.restart_progress()
             if outcome is restart.Outcome.READY:
                 self.successor = successor_args(self.command_line, self.hold_wakes)
-                print("dromond: stopping for a restart", file=sys.stderr)
+                checknotes.note("dromond: stopping for a restart")
                 self.stop_requested.set()
                 return
             if outcome is restart.Outcome.ABANDONED:
@@ -2496,20 +2547,18 @@ class Daemon:
                 await asyncio.to_thread(shutil.rmtree, scratch, True)
         self.scheduler.restore_checked(mismatch)
         if mismatch is None:
-            print(
+            checknotes.note(
                 f"dromond: the snapshot at event {restored.seq} agrees with a full"
-                " replay of the log",
-                file=sys.stderr,
+                " replay of the log"
             )
             return None
         cause, kind = mismatch
-        print(
+        checknotes.note(
             f"dromond: the snapshot at event {restored.seq} was not confirmed by a"
             f" full replay of the log, mismatch {cause.value}"
             + (f", class {kind}" if kind else "")
             + ". Every line is held, the snapshot is deleted, and the daemon must be"
-            " restarted, which replays the whole log",
-            file=sys.stderr,
+            " restarted, which replays the whole log"
         )
         return mismatch
 
@@ -2704,9 +2753,8 @@ class PeerSession:
         try:
             self.peer_started = await asyncio.to_thread(self.daemon.start_of, pid)
         except Exception as error:  # noqa: BLE001, any failure refuses the caller
-            print(
-                f"dromond: the start time of pid {pid} could not be read: {error}",
-                file=sys.stderr,
+            checknotes.note(
+                f"dromond: the start time of pid {pid} could not be read: {error}"
             )
 
     async def _find_entry(self, line: bytes) -> None:
@@ -3090,7 +3138,7 @@ async def _write(writer: PeerWriter, response: Response) -> None:
     try:
         encoded = encode_response(response)
     except ProtocolError as error:
-        print(f"dromond: a response could not be encoded: {error}", file=sys.stderr)
+        checknotes.note(f"dromond: a response could not be encoded: {error}")
         encoded = encode_response(
             Response(
                 response.request_id,
@@ -3247,9 +3295,8 @@ async def tls_peer_connection(
         )
     except (OSError, TimeoutError) as error:
         # ``ssl.SSLError`` and ``ConnectionError`` are ``OSError``.
-        print(
-            f"dromond: refused a tls connection, its handshake failed: {error!r}",
-            file=sys.stderr,
+        checknotes.note(
+            f"dromond: refused a tls connection, its handshake failed: {error!r}"
         )
         await _closed(writer)
         return
@@ -3257,9 +3304,8 @@ async def tls_peer_connection(
     if pin is None or (
         pinned_peer(daemon.project.federation, daemon.log.state, pin) is None
     ):
-        print(
-            "dromond: refused a tls connection, its key matches no inbound tls peer",
-            file=sys.stderr,
+        checknotes.note(
+            "dromond: refused a tls connection, its key matches no inbound tls peer"
         )
         await _closed(writer)
         return
@@ -3282,9 +3328,8 @@ async def open_tls_peer_connection(
         pin = await asyncio.wait_for(stream.handshake(), TLS_HANDSHAKE_TIMEOUT_SECONDS)
     except (OSError, TimeoutError) as error:
         # ``OpenTlsError`` is a ``ConnectionError``, so an ``OSError``.
-        print(
-            f"dromond: refused an open tls connection, its handshake failed: {error!r}",
-            file=sys.stderr,
+        checknotes.note(
+            f"dromond: refused an open tls connection, its handshake failed: {error!r}"
         )
         await _closed(writer)
         return
@@ -3332,9 +3377,8 @@ class ConnectionCap:
         false closes a refused one without a response, as on the TLS listener, where
         a plain line would only break the client's handshake."""
         if self.active >= self.limit:
-            print(
-                f"dromond: refused a connection, {self.limit} {self.what} are open",
-                file=sys.stderr,
+            checknotes.note(
+                f"dromond: refused a connection, {self.limit} {self.what} are open"
             )
             if not answer:
                 await _closed(writer)
@@ -3371,10 +3415,7 @@ def _outbound_token(store: Path, peer_id: str) -> str | None:
     try:
         return stored_token(store, peer_id)
     except FederationError as error:
-        print(
-            f"dromond: the token for peer {peer_id} is unusable: {error}",
-            file=sys.stderr,
-        )
+        checknotes.note(f"dromond: the token for peer {peer_id} is unusable: {error}")
         return None
 
 
@@ -3394,7 +3435,7 @@ async def _guarded(
     if reason is None:
         await serving()
         return
-    print(f"dromond: refused a connection, {reason}", file=sys.stderr)
+    checknotes.note(f"dromond: refused a connection, {reason}")
     try:
         await _write(
             writer,
@@ -3428,16 +3469,14 @@ def watch_task(
         error = task.exception()
         if error is not None:
             trace = "".join(traceback.format_exception(error)).rstrip()
-            print(
+            checknotes.note(
                 f"dromond: the {what} ended with an unexpected error, and its work"
-                f" waits until the daemon restarts\n{trace}",
-                file=sys.stderr,
+                f" waits until the daemon restarts\n{trace}"
             )
         elif not stop.is_set():
-            print(
+            checknotes.note(
                 f"dromond: the {what} ended before the daemon stopped, and its work"
-                " waits until the daemon restarts",
-                file=sys.stderr,
+                " waits until the daemon restarts"
             )
 
     return ended
@@ -3512,10 +3551,9 @@ async def serve(daemon: Daemon) -> None:
             )
         )
         agent_path.chmod(0o600)
-        print(
+        checknotes.note(
             f"dromond: agents may connect on {agent_path}, anonymous"
-            f" {daemon.agents.anonymous}, at most {daemon.agents.max_access}",
-            file=sys.stderr,
+            f" {daemon.agents.anonymous}, at most {daemon.agents.max_access}"
         )
     # One cap counts the peer socket's connections and the TLS listener's together,
     # each from its accept, so a TLS connection counts before its handshake.
@@ -3558,7 +3596,7 @@ async def serve(daemon: Daemon) -> None:
             )
         )
         peer_path.chmod(0o600)
-        print(f"dromond: peers may connect on {peer_path}", file=sys.stderr)
+        checknotes.note(f"dromond: peers may connect on {peer_path}")
     tls_listener = await _listen_tls(daemon, peer_cap, writers)
     if tls_listener is not None:
         servers.append(tls_listener)
@@ -3586,7 +3624,7 @@ async def serve(daemon: Daemon) -> None:
     try:
         # The umask already gives 0600, and this states it rather than relying on it.
         socket_path.chmod(0o600)
-        print(f"dromond: serving {daemon.paths.root} on {socket_path}", file=sys.stderr)
+        checknotes.note(f"dromond: serving {daemon.paths.root} on {socket_path}")
         await daemon.stop_requested.wait()
     finally:
         spawn.watch_starts(None)
@@ -3595,9 +3633,8 @@ async def serve(daemon: Daemon) -> None:
         try:
             await verifying
         except Exception as error:  # noqa: BLE001, a stop must still close the sockets
-            print(
-                f"dromond: the restore check ended with {type(error).__name__}",
-                file=sys.stderr,
+            checknotes.note(
+                f"dromond: the restore check ended with {type(error).__name__}"
             )
         # Its watch has said how it ended, and an error here must not keep the
         # sockets open.
@@ -3641,9 +3678,8 @@ def admitted_network(
     )
     if isinstance(host, str) and federation.admits(host):
         return True
-    print(
-        f"dromond: refused a tls connection from {host}, outside allowed_networks",
-        file=sys.stderr,
+    checknotes.note(
+        f"dromond: refused a tls connection from {host}, outside allowed_networks"
     )
     return False
 
@@ -3663,7 +3699,7 @@ async def _listen_tls(
     try:
         serving = tls_serving(daemon)
     except (FederationError, OSError) as error:
-        print(f"dromond: nothing listens over tls on {where}: {error}", file=sys.stderr)
+        checknotes.note(f"dromond: nothing listens over tls on {where}: {error}")
         return None
 
     async def accept(
@@ -3685,9 +3721,9 @@ async def _listen_tls(
             accept, host, port, limit=MAX_HELLO_LINE_BYTES
         )
     except OSError as error:
-        print(f"dromond: nothing listens over tls on {where}: {error}", file=sys.stderr)
+        checknotes.note(f"dromond: nothing listens over tls on {where}: {error}")
         return None
-    print(f"dromond: peers may connect over tls on {where}", file=sys.stderr)
+    checknotes.note(f"dromond: peers may connect over tls on {where}")
     return server
 
 
@@ -3787,16 +3823,12 @@ def start_successor(paths: ProjectPaths, args: Sequence[str]) -> int:
     try:
         pid = client.start(paths, args)
     except (client.DaemonFailed, PathError, ValueError, OSError) as error:
-        print(
+        checknotes.note(
             f"dromond: the restarted daemon did not start: {error}. No daemon runs"
-            " for the project until dromon start succeeds",
-            file=sys.stderr,
+            " for the project until dromon start succeeds"
         )
         return exits.FAILURE
-    print(
-        f"dromond: stopped for a restart, and the successor is pid {pid}",
-        file=sys.stderr,
-    )
+    checknotes.note(f"dromond: stopped for a restart, and the successor is pid {pid}")
     return exits.OK
 
 
@@ -3972,9 +4004,8 @@ def open_registration(
         registry.register(directory, entry, start_of)
     except registry.RegistryError as error:
         raise FederationError(str(error)) from error
-    print(
-        f"dromond: registered for open local federation as {name} in {directory}",
-        file=sys.stderr,
+    checknotes.note(
+        f"dromond: registered for open local federation as {name} in {directory}"
     )
     return entry
 
@@ -3990,7 +4021,7 @@ def make_index(registry_dir: Path) -> bool:
     try:
         fleet.ensure_index(registry_dir)
     except fleet.FleetError as error:
-        print(f"dromond: {error}", file=sys.stderr)
+        checknotes.note(f"dromond: {error}")
         return False
     return True
 
@@ -4021,10 +4052,7 @@ def fleet_registration(
         )
         fleet.write_index_entry(directory, entry)
     except Exception as error:  # noqa: BLE001, any failure leaves the daemon unlisted
-        print(
-            f"dromond: not listed in the fleet index {directory}: {error}",
-            file=sys.stderr,
-        )
+        checknotes.note(f"dromond: not listed in the fleet index {directory}: {error}")
         return None
     return entry
 
@@ -4311,10 +4339,9 @@ def check_grok_profiles(
                 existing and scheduler.state.lines[line_id].hibernated
             )
             if dormant and waking is None:
-                print(
+                checknotes.note(
                     f"dromond: warning: {message}. Fix this profile before waking"
-                    " the line. Retired lines cannot be woken.",
-                    file=sys.stderr,
+                    " the line. Retired lines cannot be woken."
                 )
             else:
                 raise SandboxError(message) from error
@@ -4356,9 +4383,9 @@ def start_teacher(config: ProjectConfig, paths: ProjectPaths) -> Teacher | None:
     if config.teacher is None or not config.teacher.autostart:
         return None
     teacher = Teacher(config.teacher, paths.runtime_dir)
-    print(f"dromond: loading the teacher {config.teacher.model}", file=sys.stderr)
+    checknotes.note(f"dromond: loading the teacher {config.teacher.model}")
     found = teacher.up()
-    print(f"dromond: teacher {found.summary()}", file=sys.stderr)
+    checknotes.note(f"dromond: teacher {found.summary()}")
     return teacher
 
 
@@ -4368,7 +4395,7 @@ def release_teacher(teacher: Teacher) -> None:
     try:
         teacher.down()
     except TeacherError as error:
-        print(f"dromond: could not release the teacher: {error}", file=sys.stderr)
+        checknotes.note(f"dromond: could not release the teacher: {error}")
 
 
 def resolve(config: ProjectConfig, overrides: Overrides) -> tuple[Limits, str, float]:
@@ -4504,11 +4531,10 @@ def report_unsealed(scheduler: Scheduler) -> None:
     stores with literal values, from before sealing. **Task of 2026-11-01.** Nothing
     is migrated on its own, so the operator chooses when to configure each again."""
     for line_id, count in scheduler.unsealed_lines().items():
-        print(
+        checknotes.note(
             f"dromond: line {line_id}'s configuration holds {count} literal"
             " value(s) the event log stores as written; configure the line again"
-            " to seal them, and see EVENT_LOG.md for the events that keep them",
-            file=sys.stderr,
+            " to seal them, and see EVENT_LOG.md for the events that keep them"
         )
 
 
@@ -4519,10 +4545,9 @@ def report_start(log: EventLog, live_log: Path, check_only: bool) -> None:
     opens its own copy of the log without the snapshot and compares the two later,
     so it says only that."""
     if check_only:
-        print(
+        checknotes.note(
             "dromond: the check replays its copy of the log in full and compares the"
             f" snapshot beside {live_log.name} with it",
-            file=sys.stderr,
         )
         return
     start = log.start
@@ -4537,7 +4562,7 @@ def report_start(log: EventLog, live_log: Path, check_only: bool) -> None:
             f"replayed all {start.replayed} events in {milliseconds} ms, since the"
             f" snapshot was ignored: {start.reason}"
         )
-    print(f"dromond: {said}", file=sys.stderr)
+    checknotes.note(f"dromond: {said}")
 
 
 def private_dirs(paths: ProjectPaths) -> tuple[Path, ...]:
@@ -4616,7 +4641,7 @@ async def check_launch_survival() -> bool:
     on a limit of the machine it ran on. ``dromon.launchsmoke`` says why."""
     report = await launchsmoke.check_launches()
     for line in report.lines():
-        print(f"dromond: {line}", file=sys.stderr)
+        checknotes.note(f"dromond: {line}")
     return report.passed or report.unverified is not None
 
 
@@ -4679,18 +4704,16 @@ async def check_engine_launches(daemon: Daemon, socket_path: Path) -> bool:
                     else None
                 )
                 if inactive is not None:
-                    print(
-                        f"dromond: line {line_id} skipped because it is {inactive}",
-                        file=sys.stderr,
+                    checknotes.note(
+                        f"dromond: line {line_id} skipped because it is {inactive}"
                     )
                     continue
                 model = daemon.scheduler.model_of(line_id)
                 engine_name = ENGINE_OF[model]
                 if engine_name in ("cursor-agent", "antigravity"):
-                    print(
+                    checknotes.note(
                         f"dromond: line {line_id} engine {engine_name} not checkable:"
-                        " no no-prompt startup check; skipped without refusing restart",
-                        file=sys.stderr,
+                        " no no-prompt startup check; skipped without refusing restart"
                     )
                     continue
                 diagnostics = evidence.StartupDiagnostics()
@@ -4723,16 +4746,14 @@ async def check_engine_launches(daemon: Daemon, socket_path: Path) -> bool:
                         withheld = daemon.scheduler.discloses(message)
                     except Exception:  # noqa: BLE001, screening fails closed
                         withheld = True
-                    print(
+                    checknotes.note(
                         "dromond: engine startup check failed, diagnostic withheld"
                         if withheld
-                        else message,
-                        file=sys.stderr,
+                        else message
                     )
                 else:
-                    print(
-                        f"dromond: line {line_id} engine {engine_name} passed",
-                        file=sys.stderr,
+                    checknotes.note(
+                        f"dromond: line {line_id} engine {engine_name} passed"
                     )
                 finally:
                     evidence.STARTUP_STDERR.reset(token)
@@ -4806,7 +4827,7 @@ def run(
         limits, operator, tick = resolve(config, given)
         lock = None if check_only else acquire_lock(paths.lock)
     except AlreadyRunning as error:
-        print(f"dromond: {error}", file=sys.stderr)
+        checknotes.note(f"dromond: {error}")
         return exits.ALREADY_RUNNING
     except (
         PathError,
@@ -4816,7 +4837,7 @@ def run(
         peercred.PeerCredentialError,
         registry.RegistryError,
     ) as error:
-        print(f"dromond: {error}", file=sys.stderr)
+        checknotes.note(f"dromond: {error}")
         return exits.FAILURE
     line_tokens = LineTokens()
     line_secrets = {
@@ -4925,11 +4946,12 @@ def run(
                 config.run_parameters,
                 config.run_slot_lease,
                 config.run_queue_max_age_seconds,
+                policies=config.run_policies,
             )
             check_lines_sandboxed(config, log, scheduler)
             unavailable = unavailable_sandbox_warning(config, log, scheduler)
             if unavailable is not None:
-                print(f"dromond: warning: {unavailable}", file=sys.stderr)
+                checknotes.note(f"dromond: warning: {unavailable}")
             check_roles(scheduler, log, config)
             apply_project(scheduler, log, config)
             report_unsealed(scheduler)
@@ -4962,9 +4984,9 @@ def run(
                 )
                 daemon.apply_project_values()
                 for notice in apply_roles(scheduler, log, config):
-                    print(f"dromond: {notice}", file=sys.stderr)
+                    checknotes.note(f"dromond: {notice}")
                 for warning in config_warnings(config, paths.root):
-                    print(f"dromond: warning: {warning}", file=sys.stderr)
+                    checknotes.note(f"dromond: warning: {warning}")
                 # Checked here as well as in ``serve``, so a refused relay stops the
                 # start before any socket is made.
                 daemon.relay_routes(config, protection_paths=validation_paths)
@@ -4978,7 +5000,7 @@ def run(
                         if held_refusal is not None
                         else check_snapshot(held, log_path, through=copied_through)
                     )
-                    print(f"dromond: {said}", file=sys.stderr)
+                    checknotes.note(f"dromond: {said}")
                     if not agrees:
                         return exits.FAILURE
                     if launch_checks:
@@ -4995,10 +5017,10 @@ def run(
                     # Round 16 review, finding 2. Read last, after the engine
                     # checks, so it is as near the stop as the check comes.
                     since = snapshot_since_held(snapshot_path(paths.event_log), held)
-                    print(f"dromond: {since}", file=sys.stderr)
+                    checknotes.note(f"dromond: {since}")
                     if observe is not None:
                         observe(log)
-                    print(CHECK_PASSED, file=sys.stderr)
+                    checknotes.note(CHECK_PASSED)
                     return exits.OK
                 entry = open_registration(
                     paths,
@@ -5037,7 +5059,7 @@ def run(
         EngineRefused,
         OSError,
     ) as error:
-        print(f"dromond: {error}", file=sys.stderr)
+        checknotes.note(f"dromond: {error}")
         return exits.FAILURE
     finally:
         if scheduler is not None:
@@ -5057,7 +5079,7 @@ def run(
             os.close(lock)
     if successor is not None:
         return start_successor(paths, successor)
-    print("dromond: stopped", file=sys.stderr)
+    checknotes.note("dromond: stopped")
     return exits.OK
 
 
@@ -5140,14 +5162,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         paths = project_paths(project, runtime_dir)
     except PathError as error:
-        print(f"dromond: {error}", file=sys.stderr)
+        checknotes.note(f"dromond: {error}")
         return exits.FAILURE
     tick: float | None = arguments.tick_seconds
     if tick is not None and not 0 <= tick <= MAX_TICK_SECONDS:
-        print(
-            f"dromond: --tick-seconds must be in [0, {MAX_TICK_SECONDS}]",
-            file=sys.stderr,
-        )
+        checknotes.note(f"dromond: --tick-seconds must be in [0, {MAX_TICK_SECONDS}]")
         return exits.USAGE
     overrides = Overrides(
         operator=arguments.operator,
@@ -5159,20 +5178,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         resolve(ProjectConfig(), overrides)
     except (ValueError, InvalidField) as error:
-        print(f"dromond: {error}", file=sys.stderr)
+        checknotes.note(f"dromond: {error}")
         return exits.USAGE
     hold: bool = arguments.hold_wakes
     check: bool = arguments.check
     if arguments.check_engines and not check:
-        print("dromond: --check-engines requires --check", file=sys.stderr)
+        checknotes.note("dromond: --check-engines requires --check")
         return exits.USAGE
-    return run(
-        paths,
-        overrides=overrides,
-        hold_wakes=hold,
-        check_only=check,
-        launch_checks=arguments.check_engines,
-    )
+    with checknotes.channel():
+        return run(
+            paths,
+            overrides=overrides,
+            hold_wakes=hold,
+            check_only=check,
+            launch_checks=arguments.check_engines,
+        )
 
 
 if __name__ == "__main__":

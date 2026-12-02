@@ -133,7 +133,9 @@ def project(tmp_path: Path) -> Generator[Path]:
     yield tmp_path
 
 
-def scheduler_on(log: EventLog, root: Path) -> Scheduler:
+def scheduler_on(
+    log: EventLog, root: Path, commands: dict[str, tuple[str, ...]] | None = None
+) -> Scheduler:
     found = Scheduler(
         log,
         no_engine,
@@ -145,7 +147,9 @@ def scheduler_on(log: EventLog, root: Path) -> Scheduler:
         run_occupied=stand_in_occupied,
     )
     found.set_runs(
-        {
+        commands
+        if commands is not None
+        else {
             "gate": python_command("print('gate passed')"),
             "failing": FAILING,
             "leaking": LEAKING,
@@ -793,8 +797,7 @@ def test_a_wait_on_a_run_survives_a_daemon_restart(project: Path) -> None:
         wake_id = log.state.scheduled["alpha"].message_id
     try:
         with EventLog(path) as log:
-            after = scheduler_on(log, project)
-            after.set_runs({"suite": FLAG_WAIT})
+            after = scheduler_on(log, project, {"suite": FLAG_WAIT})
             asyncio.run(after.reconcile_runs())
             pending = log.state.scheduled["alpha"]
             assert (pending.message_id, pending.task_id) == (wake_id, started.run_id)

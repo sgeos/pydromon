@@ -111,6 +111,7 @@ class Check:
     name: str
     outcome: Outcome
     detail: str
+    summary: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -327,8 +328,6 @@ def check_start(
         return Check("start", Outcome.FAIL, f"the start check raised {error!r}"), None
     lines = [line.strip() for line in words.getvalue().splitlines() if line]
     said = " ".join(lines)
-    if code != 0:
-        return Check("start", Outcome.FAIL, said or f"exit code {code}"), None
     # Dormant Grok profiles need repair before awakening. Other start warnings,
     # including host sandbox prerequisites, remain diagnostic notes and do not
     # change whether the copied state passes the upgrade start check.
@@ -337,7 +336,24 @@ def check_start(
         if any(line.startswith("dromond: warning: Grok line ") for line in lines)
         else Outcome.PASS
     )
-    return Check("start", outcome, said), seen[-1] if seen else None
+    profiles = re.findall(
+        r"dromond: warning: (Grok line [^,]+, profile [^:]+):", words.getvalue()
+    )
+    roles = re.findall(r"dromond: role (\S+) was changed", words.getvalue())
+    verdict = "passed" if code == 0 else f"failed with exit code {code}"
+    summary = (
+        f"start {verdict}; dormant profiles {len(profiles)}"
+        + f"; role overrides {len(roles)}: "
+        + ", ".join(roles[:16])
+        + "; profiles: "
+        + ", ".join(profiles[:8])
+    )
+    if code != 0:
+        summary += "; " + (lines[-1] if lines else "no diagnostic")
+        return Check("start", Outcome.FAIL, said or f"exit code {code}", summary), None
+    return Check(
+        "start", outcome, said, summary + ". Use --verbose for full diagnostics"
+    ), seen[-1] if seen else None
 
 
 def held_lines(state: State) -> Check:
@@ -358,8 +374,12 @@ def held_lines(state: State) -> Check:
         for line_id, question, cause in held[:MAX_LISTED]
     ]
     parts += [f"{line_id} hibernated" for line_id in hibernated[:MAX_LISTED]]
+    counts = (
+        f"held {len(held)}, hibernated {len(hibernated)},"
+        f" retired {len(state.retired_lines)}"
+    )
     if not parts:
-        return Check("held", Outcome.PASS, "no line is held or hibernated")
+        return Check("held", Outcome.PASS, "no line is held or hibernated", counts)
     return Check(
         "held",
         Outcome.WARN,
@@ -367,6 +387,7 @@ def held_lines(state: State) -> Check:
         + ". These stay so after the upgrade. Release a held line with dromon release"
         " LINE, or by answering its question, once its cause is understood, and"
         " awaken a hibernated one with dromon awaken LINE",
+        counts,
     )
 
 
@@ -530,8 +551,15 @@ def check_floor(repository: Path | None, from_commit: str | None) -> Check:
             Outcome.PASS,
             f"every one-way change is contained in {from_commit}, so it can open a log"
             " this code writes",
+            "newer floors 0, unknown floors 0, ancestry mismatch False",
         )
-    return Check("floor", Outcome.WARN, ". ".join(parts))
+    return Check(
+        "floor",
+        Outcome.WARN,
+        ". ".join(parts),
+        f"newer floors {len(newer)}, unknown floors {len(unknown)},"
+        f" ancestry mismatch {behind}",
+    )
 
 
 def installed_repository() -> Path | None:
@@ -698,10 +726,23 @@ def run_checks(
             os.close(lock)
 
 
-def render(report: Report) -> str:
+def check_detail(check: Check, *, verbose: bool = False) -> str:
+    """Routine output is bounded per check. Full diagnostics remain opt-in."""
+    if verbose:
+        return check.detail
+    text = " ".join((check.summary or check.detail).split())
+    if len(text.encode("utf-8")) <= 1024:
+        return text
+    return (
+        text.encode("utf-8")[:970].decode("utf-8", errors="ignore")
+        + " ... use --verbose for full diagnostics"
+    )
+
+
+def render(report: Report, *, verbose: bool = False) -> str:
     """The report as text, one check to a line, then the verdict."""
     lines = [
-        f"{check.name}: {check.outcome.value}: {check.detail}"
+        f"{check.name}: {check.outcome.value}: {check_detail(check, verbose=verbose)}"
         for check in report.checks
     ]
     lines.append(

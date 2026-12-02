@@ -62,6 +62,7 @@ from dromon.model import (
 )
 from dromon import commitruns, runparams, sessionname
 from dromon.runparams import RunParameter
+from dromon.runregistry import RunPolicy
 from dromon import settings as engine_settings
 from dromon.sandbox import SandboxConfig, SandboxError, merge, parse_sandbox
 from dromon.settings import SettingsConfig, SettingsError, parse_settings
@@ -129,6 +130,7 @@ LEASE_KEYS: Final = frozenset({"names", "ttl_seconds"})
 RUN_KEYS: Final = frozenset(
     {
         "commands",
+        "policies",
         "commit_commands",
         "commit_refs",
         "parameters",
@@ -156,6 +158,7 @@ class RunTables:
     """**Round 17, item 1.** The lease a run waits behind, or ``None``."""
     queue_max_age_seconds: int = DEFAULT_QUEUE_MAX_AGE_SECONDS
     """**Review of 883c00f, finding 1.** The longest a queued run waits."""
+    policies: dict[str, RunPolicy] = field(default_factory=dict[str, RunPolicy])
 
 
 MAX_RUN_COMMANDS: Final = 64
@@ -508,6 +511,7 @@ class ProjectConfig:
     run_commands: dict[str, tuple[str, ...]] = field(
         default_factory=dict[str, tuple[str, ...]]
     )
+    run_policies: dict[str, RunPolicy] = field(default_factory=dict[str, RunPolicy])
     """The commands lines may start as supervised runs, by name, each as its
     program and arguments. ``docs/architecture/RUNS.md`` is normative."""
     run_commit_commands: dict[str, tuple[str, ...]] = field(
@@ -795,6 +799,7 @@ class _Reader:
             lease_names=lease_names,
             lease_ttl_seconds=lease_ttl,
             run_commands=run_tables.commands,
+            run_policies=run_tables.policies,
             run_commit_commands=run_tables.commit_commands,
             run_commit_refs=run_tables.commit_refs,
             run_parameters=run_tables.parameters,
@@ -926,7 +931,36 @@ class _Reader:
                 f"must be a whole number from {MIN_QUEUE_MAX_AGE_SECONDS} to"
                 f" {MAX_QUEUE_MAX_AGE_SECONDS}",
             )
-        return RunTables(commands, commit_commands, found, parameters, slot, age)
+        policies: dict[str, RunPolicy] = {}
+        for name, value in self.table(
+            document.get("policies", {}),
+            "runs.policies",
+            frozenset({**commands, **commit_commands}),
+        ).items():
+            policy = self.table(
+                value, f"runs.policies.{name}", frozenset({"lines", "roles"})
+            )
+            names: dict[str, tuple[str, ...]] = {}
+            for key in ("lines", "roles"):
+                given = policy.get(key, [])
+                if not isinstance(given, list) or len(cast(list[object], given)) > 128:
+                    raise self.fail(
+                        f"runs.policies.{name}.{key}",
+                        "must be an array of at most 128 identifiers",
+                    )
+                items = cast(list[object], given)
+                if any(
+                    not isinstance(item, str) or ID_PATTERN.fullmatch(item) is None
+                    for item in items
+                ):
+                    raise self.fail(
+                        f"runs.policies.{name}.{key}", "must hold identifiers"
+                    )
+                names[key] = tuple(sorted(set(cast(list[str], items))))
+            policies[name] = RunPolicy(names["lines"], names["roles"])
+        return RunTables(
+            commands, commit_commands, found, parameters, slot, age, policies
+        )
 
     def run_parameters(
         self, value: object, argvs: Mapping[str, tuple[str, ...]]

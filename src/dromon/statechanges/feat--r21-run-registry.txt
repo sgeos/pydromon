@@ -1,0 +1,1 @@
+Run registry reload audit events and optional run start provenance extend the codec surface. Registry audit events require a registered operator and do not mutate replayed registry state.

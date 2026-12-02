@@ -869,6 +869,18 @@ even with zero cadence. Tests that advance an injected clock must also provide a
 event to notify the scheduler of that change.
 This avoids spending processor time polling a clock that cannot advance itself.
 
+## Run command policies
+
+**Round 21.** `[runs.policies.COMMAND]` accepts `lines` and `roles`, arrays of at
+most 128 identifiers each. Missing arrays are empty. Duplicate identifiers are
+collapsed and arrays are sorted. An unknown command or key is refused. A missing
+command policy preserves the existing access checks. A present empty policy
+permits no start. Either a matching line or current role grants policy permission,
+subject to the existing ownership and working directory checks.
+Default deny applies only to commands that name a policy. Omitting a policy keeps
+access open to every line that meets the existing checks. Name a policy for any
+command that matters.
+
 ## Governor observation
 
 **Fact.** The optional restart-only `governor` table configures deterministic
