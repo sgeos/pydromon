@@ -353,6 +353,7 @@ SCENARIO: tuple[Event, ...] = (
         content="d" * 64,
         snapshot="/private/gate-input",
         snapshot_digest="f" * 64,
+        environment_names="HOME,PATH",
     ),
     RunEnded(
         "r-1",

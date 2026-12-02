@@ -70,6 +70,10 @@ def capture(source: Path, destination: Path) -> Snapshot:
     try:
         # The shared listing reader bounds records, bytes and process lifetime.
         paths = readiness.snapshot_paths(source, MAX_FILES, _remaining(deadline))
+        if any(
+            "secret" in (part.casefold() for part in path.split("/")) for path in paths
+        ):
+            raise SnapshotRefused("snapshot input lies under a secret directory")
         destination.mkdir(mode=0o700)
         root = os.open(source, FLAGS | os.O_DIRECTORY)
         digest = hashlib.sha256(b"dromon-gate-snapshot-v1\0")
@@ -147,3 +151,34 @@ def prepare(
     except BaseException:
         commitruns.remove_checkout(base, run_id)
         raise
+
+
+def environment(tree: Path, interpreter: dict[str, str]) -> dict[str, str]:
+    """Fixed gate environment with no inherited Python or tool configuration."""
+    home = tree.parent / "home"
+    temporary = tree.parent / "tmp"
+    home.mkdir(mode=0o700, exist_ok=True)
+    temporary.mkdir(mode=0o700, exist_ok=True)
+    return {
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": str(home),
+        "TMPDIR": str(temporary),
+        "LC_ALL": "C",
+        **interpreter,
+    }
+
+
+def integrity(tree: Path, expected: str) -> str:
+    """Bounded end check, including nonignored additions, outside the event loop.
+
+    This detects final differences, not temporary edits restored before the check.
+    The command and all other processes with the daemon's authority remain trusted.
+    """
+    import tempfile
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="verify-", dir=tree.parent) as area:
+            observed = capture(tree, Path(area) / "input")
+        return "unchanged" if observed.digest == expected else "changed"
+    except (SnapshotRefused, OSError):
+        return "unverifiable"

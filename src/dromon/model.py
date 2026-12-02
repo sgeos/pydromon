@@ -2422,8 +2422,16 @@ class RunStarted:
 
     snapshot: str | None = None
     snapshot_digest: str | None = None
+    environment_names: str | None = None
 
     def __post_init__(self) -> None:
+        if self.environment_names is not None:
+            check_text("environment_names", self.environment_names, 512)
+            names = self.environment_names.split(",")
+            if names != sorted(set(names)) or any(
+                re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", name) is None for name in names
+            ):
+                raise InvalidField("environment_names must be sorted variable names")
         if (self.snapshot is None) != (self.snapshot_digest is None):
             raise InvalidField("snapshot path and digest must be given together")
         if self.snapshot is not None:

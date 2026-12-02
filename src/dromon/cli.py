@@ -2615,6 +2615,8 @@ def _receipt_details(view: dict[str, object]) -> list[str]:
     digest of it, who admitted the run while the status deferred runs, and the counts of
     the output's final line, which are the output's own claim."""
     details: list[str] = []
+    if view.get("environment_names") is not None:
+        details.append(f"environment names: {view['environment_names']}")
     if view.get("snapshot_digest") is not None:
         details.append(f"snapshot SHA-256: {view['snapshot_digest']}")
     commit, worktree_commit = view.get("commit"), view.get("workdir_commit")

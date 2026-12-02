@@ -115,6 +115,8 @@ def test_scheduler_runs_the_start_time_snapshot(
     source = tmp_path / "source"
     source.mkdir()
     rig = Rig(source)
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k no_tests_can_match")
+    monkeypatch.setenv("PYTHONPATH", "/hostile/python/path")
     try:
         project(source)
         monkeypatch.setattr(Scheduler, "_make_snapshot", REAL_MAKE_SNAPSHOT)
@@ -142,10 +144,22 @@ def test_scheduler_runs_the_start_time_snapshot(
         assert isinstance(started, RunStarted)
         assert started.snapshot is not None
         assert started.snapshot_digest is not None
+        assert started.environment_names is not None
+        assert "PYTHONPATH" not in started.environment_names
+        assert "PYTEST_ADDOPTS" not in started.environment_names
         (source / "new").write_text("later input")
         assert (Path(started.snapshot) / "new").read_text() == "start input"
+        if queued:
+            child = rig.scheduler._run_children[started.run_id]  # pyright: ignore[reportPrivateUsage]
+            child.wait(timeout=20)
+            (Path(started.snapshot) / "new").write_text("modified after command")
         rig.finish(started.run_id)
         assert "start input" in (source / started.output_file).read_text()
+        assert rig.log.state.runs[started.run_id].ended is not None
+        ended = rig.log.state.runs[started.run_id].ended
+        assert ended is not None
+        expected = "changed" if queued else "unchanged"
+        assert f"inputs at run end were {expected}" in ended.note
         if queued:
             history = rig.log.state.queue_ends
             assert next(iter(history.values())).run_id == started.run_id
@@ -164,3 +178,86 @@ def test_refused_prepare_removes_private_copy(tmp_path: Path) -> None:
     with pytest.raises(gatesnapshot.SnapshotRefused):
         gatesnapshot.prepare(base, "r-refused", source, head)
     assert not (base / "r-refused").exists()
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+@pytest.mark.parametrize("directory", ["secret", "nested/secret"])
+def test_secret_paths_are_never_copied(
+    tmp_path: Path, tracked: bool, directory: str
+) -> None:
+    source = source_at(tmp_path)
+    prohibited = source / directory / "input"
+    prohibited.parent.mkdir(parents=True)
+    prohibited.write_text("synthetic test input")
+    if tracked:
+        spawn.run(["git", "-C", str(source), "add", "-f", "."], check=True, timeout=20)
+    target = tmp_path / "snapshot"
+    with pytest.raises(gatesnapshot.SnapshotRefused, match="secret directory"):
+        gatesnapshot.capture(source, target)
+    assert not target.exists()
+
+
+def test_tracked_ignored_input_is_included(tmp_path: Path) -> None:
+    source = source_at(tmp_path)
+    (source / "ignored").write_text("tracked despite ignore")
+    spawn.run(
+        ["git", "-C", str(source), "add", "-f", "ignored"], check=True, timeout=20
+    )
+    target = tmp_path / "snapshot"
+    gatesnapshot.capture(source, target)
+    assert (target / "ignored").read_text() == "tracked despite ignore"
+
+
+def test_end_integrity_detects_changes_and_refusal(tmp_path: Path) -> None:
+    from test_queue_same_tree import project
+    from test_run_tree import git
+
+    source = project(tmp_path / "source")
+    tree, captured = gatesnapshot.prepare(
+        tmp_path / "private",
+        "r-integrity",
+        source,
+        git(source, "rev-parse", "HEAD").strip(),
+    )
+    assert gatesnapshot.integrity(tree, captured.digest) == "unchanged"
+    (tree / "a.txt").write_text("changed by command")
+    assert gatesnapshot.integrity(tree, captured.digest) == "changed"
+    (tree / "link").symlink_to(tree / "a.txt")
+    assert gatesnapshot.integrity(tree, captured.digest) == "unverifiable"
+
+
+def test_hostile_environment_cannot_deselect_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import sys
+
+    from dromon import commitruns
+
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k cannot_match")
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "hostile"))
+    tree = tmp_path / "input"
+    tree.mkdir()
+    (tree / "test_input.py").write_text("def test_expected(): assert True\n")
+    environment = gatesnapshot.environment(
+        tree, commitruns.interpreter_environment(Path(sys.executable))
+    )
+    assert set(environment) == {
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LC_ALL",
+        "UV_PYTHON",
+        "UV_PYTHON_DOWNLOADS",
+    }
+    assert "PYTEST_ADDOPTS" in os.environ
+    result = spawn.run(
+        [sys.executable, "-m", "pytest", "-q", "test_input.py"],
+        cwd=tree,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert "1 passed" in result.stdout

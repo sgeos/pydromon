@@ -352,6 +352,7 @@ from dromon.lineconfig import (
     rooted_instructions,
 )
 from dromon.model import (
+    MAX_RUN_NOTE_BYTES,
     COMMIT_PATTERN,
     DEFAULT_ADMIT_SECONDS,
     DEFAULT_QUEUE_MAX_AGE_SECONDS,
@@ -6566,6 +6567,11 @@ class Scheduler:
             # ``commitruns.daemon_interpreter`` explains.
             environment = {**environment, "HOME": str(checkout.home), **interpreter}
         try:
+            if snapshot_digest is not None and command_dir is not None:
+                interpreter = commitruns.interpreter_environment(
+                    commitruns.daemon_interpreter()
+                )
+                environment = gatesnapshot.environment(command_dir, interpreter)
             # Round 17, item 3. A cancellation while the supervisor starts must not
             # leave it running with its input open, so the worker ends it unseen.
             launched = await self._process_worker.run(
@@ -6605,6 +6611,9 @@ class Scheduler:
                     content,
                     str(command_dir) if snapshot_digest is not None else None,
                     snapshot_digest,
+                    ",".join(sorted(environment))
+                    if snapshot_digest is not None
+                    else None,
                 )
                 self._log.append(started)
             except BaseException:
@@ -6619,7 +6628,7 @@ class Scheduler:
         self._run_children[run_id] = launched.child
         if not runs.release(launched):
             await self._end_run_child(launched.child)
-            self._record_run_end(
+            await self._record_run_end(
                 runs.Finding(
                     run_id,
                     RunStatus.STOPPED,
@@ -7169,7 +7178,7 @@ class Scheduler:
                 print(f"dromond: runs wait, as {error}", file=sys.stderr)
             return
         for finding in found:
-            self._record_run_end(finding)
+            await self._record_run_end(finding)
             runs.remove_receipt(directory, finding.run_id)
         lost = [
             r.started
@@ -7311,11 +7320,24 @@ class Scheduler:
         self._note_run_holder(cleared, f"Run cleared: {_run_line(cleared)}")
         return event
 
-    def _record_run_end(self, finding: runs.Finding) -> None:
+    async def _record_run_end(self, finding: runs.Finding) -> None:
         run = self._state().runs.get(finding.run_id)
         if run is None or run.ended is not None:
             return
         note, tail = self._screened_output(run.started.line_id, finding)
+        if run.started.snapshot is not None and run.started.snapshot_digest is not None:
+            snapshot_path = Path(run.started.snapshot)
+            snapshot_digest = run.started.snapshot_digest
+            integrity = await self._commit_worker.run(
+                lambda: gatesnapshot.integrity(snapshot_path, snapshot_digest)
+            )
+            note = _cut(note, MAX_RUN_NOTE_BYTES - 80) + (
+                f" Snapshot inputs at run end were {integrity}."
+            )
+            # A second reconciler can record the same end while this worker waits.
+            current = self._state().runs.get(finding.run_id)
+            if current is None or current.ended is not None:
+                return
         self._log.append(
             RunEnded(
                 finding.run_id,
@@ -17818,6 +17840,7 @@ def _run_view(
         "checkout": started.checkout,
         "snapshot": started.snapshot,
         "snapshot_digest": started.snapshot_digest,
+        "environment_names": started.environment_names,
         "tree": started.tree,
         "workdir_commit": started.workdir_commit,
         "dirty_paths": started.dirty_paths,
@@ -18003,6 +18026,8 @@ def _run_line(run: Run) -> str:
     )
     if started.snapshot_digest is not None:
         head += f", private snapshot SHA-256 {started.snapshot_digest}"
+    if started.environment_names is not None:
+        head += f", environment names {started.environment_names}"
     ended = run.ended
     if ended is None:
         return f"{head}, still running as process {started.pid}"

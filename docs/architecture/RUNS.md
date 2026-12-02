@@ -1698,7 +1698,10 @@ A supervised working tree run captures tracked files and nonignored untracked
 regular files into a private directory before releasing its supervisor. A queued
 run captures when it starts, rather than when it enters the queue. The source
 worktree and index are not changed. Later source edits and commits do not change
-these copied inputs. Ignored environments and caches are not copied. The gate
+these copied inputs. Ignored untracked environments and caches are not copied. Tracked files remain
+inputs even when ignore rules match them. Any listed input under a directory named
+`secret`, including a tracked or nested path, refuses the run before copying.
+Ignored untracked secret paths are absent from the listing and are never copied. The gate
 creates its own environment through its declared command.
 
 The receipt records `snapshot` and `snapshot_digest`. The digest is SHA-256 over a
@@ -1731,3 +1734,30 @@ or read external paths. Such external inputs are outside this digest.
 A local capture of this repository on 2026-12-01 copied 536 files and 10520769 bytes
 in 0.449 seconds. This observation excludes metadata preparation and depends on
 machine load and the tree contents. It is not a performance guarantee.
+
+
+Snapshot gates receive a fixed environment containing only `PATH`, `HOME`,
+`TMPDIR`, `LC_ALL`, `UV_PYTHON` and `UV_PYTHON_DOWNLOADS`. The home and temporary
+directory are private to the run. The interpreter is selected by the daemon and
+Python downloads are disabled. The search path uses fixed system installation
+directories. No caller environment variable is inherited. In particular,
+`PYTEST_ADDOPTS`, `PYTHONPATH`, Python startup settings and uv configuration
+variables supplied through the environment cannot redirect the run. The receipt
+records the sorted comma separated `environment_names`, never their values.
+The chosen interpreter, its installed site customizations, executables on that
+fixed search path and system tool configuration remain trusted external inputs.
+This environment is not a filesystem sandbox.
+
+After the supervisor ends, the daemon computes the snapshot manifest again on
+its worker before cleanup and records the result in the end receipt note.
+`unchanged` means the final listed inputs match the starting digest. `changed`
+means they differ. `unverifiable` means the bounded check was refused or could
+not read the copy. A successful command exit with either latter result does not
+establish coverage of the recorded inputs. The check uses the same byte, file
+and time bounds and a temporary copy that is removed afterwards. Ignored build
+outputs do not enter the manifest. Nonignored additions do enter it. The check
+cannot detect a temporary edit restored before verification, nor prevent
+another process with daemon authority from interfering. Commands and other
+processes with that authority must therefore be trusted to preserve inputs
+during execution. Lost runs retain the same uncertainty and are not proof that
+a surviving descendant has finished writing.
