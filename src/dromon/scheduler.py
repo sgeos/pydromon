@@ -1096,6 +1096,12 @@ BRIEF_UNTRUSTED: Final = (
 RELINQUISH_OWNERSHIP_SCHEMA: Final[dict[str, object]] = {
     "type": "object",
     "properties": {
+        "cause": {
+            "type": "string",
+            "enum": ["voluntary", "budget"],
+            "description": "Use budget when answering a budget handoff request."
+            " The current budget is checked again. Default voluntary.",
+        },
         "note": {
             "type": "string",
             "description": "The handoff note, on the template in ROLES.md, at most"
@@ -3211,7 +3217,9 @@ class Scheduler:
         from a shape that may move a role, which a seat's own recovery may rest on
         while the hold lasts. In memory, so after a restart only the provider budget
         the limit recorded as 0 percent shows that an owner cannot act."""
-        self._relinquish_pending: dict[str, tuple[str, str | None, str | None]] = {}
+        self._relinquish_pending: dict[
+            str, tuple[str, str | None, str | None, str]
+        ] = {}
         """The handoff each owner asked for inside its own turn, as its note, ``to``
         and ``back_to``, applied when that turn ends. In memory only, so a daemon
         that stops during the turn loses the request, and the line keeps its role,
@@ -7012,7 +7020,10 @@ class Scheduler:
         """Start the reconciliation asked for while the last was under way."""
         if self._run_recheck:
             self._run_recheck = False
-            self.check_runs()
+            # Shutdown cancels outstanding checks. Starting another from their
+            # callbacks would escape the loop's cancellation pass.
+            if not _task.cancelled():
+                self.check_runs()
 
     async def fresh_runs(self) -> None:
         """Reconcile the runs now and wait for it, so what follows reads every end
@@ -11170,7 +11181,12 @@ class Scheduler:
         )
 
     def relinquish_ownership(
-        self, line_id: str, note: str, to: str | None, back_to: str | None
+        self,
+        line_id: str,
+        note: str,
+        to: str | None,
+        back_to: str | None,
+        cause: str = "voluntary",
     ) -> tuple[Plan, bool]:
         """``line_id`` gives its role up with the handoff note ``note``, as
         ``roles.plan_relinquish`` decides, and returns the plan with whether it waits.
@@ -11190,8 +11206,9 @@ class Scheduler:
         if line_id in self._relinquish_pending:
             raise LineToolRefused("a handoff already waits for this turn to end")
         plan = self._plan_relinquish(line_id, note, to, back_to)
+        self._check_handoff_cause(line_id, plan.role_id, cause)
         if line_id in self._running:
-            self._relinquish_pending[line_id] = (note, to, back_to)
+            self._relinquish_pending[line_id] = (note, to, back_to, cause)
             return plan, True
         self._append_plan(plan)
         self._ownership_moved(plan)
@@ -11228,9 +11245,10 @@ class Scheduler:
         pending = self._relinquish_pending.pop(line_id, None)
         if pending is None:
             return
-        note, to, back_to = pending
+        note, to, back_to, cause = pending
         try:
             plan = self._plan_relinquish(line_id, note, to, back_to)
+            self._check_handoff_cause(line_id, plan.role_id, cause)
         except LineToolRefused as error:
             said = (
                 f"Dromon did not make the handoff {line_id} asked for in its turn,"
@@ -11241,6 +11259,31 @@ class Scheduler:
             return
         self._append_plan(plan)
         self._ownership_moved(plan)
+
+    def _check_handoff_cause(self, line_id: str, role_id: str, cause: str) -> None:
+        if cause not in ("voluntary", "budget"):
+            raise LineToolRefused("cause must be voluntary or budget")
+        if cause == "budget":
+            provider = ENGINE_OF.get(self.model_of(line_id))
+            budget = (
+                None
+                if provider is None
+                else self._state().effective_budget(provider, self._wall_clock())
+            )
+            if (
+                budget is not None
+                and budget.remaining_percent is not None
+                and budget.remaining_percent
+                > self._state().roles[role_id].handoff_below_percent
+                and (
+                    budget.resets_at is None
+                    or self._wall_clock() < parse_due(budget.resets_at)
+                )
+            ):
+                raise LineToolRefused(
+                    "the budget handoff request has lapsed because the current"
+                    " budget is above the role's threshold"
+                )
 
     def take_ownership(self, line_id: str, reason: str) -> tuple[Plan, str]:
         """``line_id`` takes its role for itself, on a ground the harness observes,
@@ -11412,6 +11455,10 @@ class Scheduler:
             role.owner is None
             or budget.remaining_percent is None
             or not below_handoff_threshold(role, budget)
+            or (
+                budget.resets_at is not None
+                and parse_due(budget.resets_at) <= self._wall_clock()
+            )
         ):
             return None
         if (budget.provider, role_id) in self._state().budget_handoffs:
@@ -11433,6 +11480,8 @@ class Scheduler:
             f"Dromon asks you to prepare a handoff of role {role_id} to {to}, since"
             f" {stated}. Leave the work in order and run the gate, then call"
             f" relinquish_ownership with to set to {to} and a handoff note."
+            " Set cause to budget. Recheck the budget before acting on this"
+            " request, which lapses when its budget window resets or recovers."
             f" {HANDOFF_TEMPLATE} If you cannot hand it over now, tell the operator"
             " why.",
         )
@@ -11456,6 +11505,7 @@ class Scheduler:
         prepare a handoff when it is below the role's threshold. An owner with a turn
         in flight is failed over once that turn ends, as every owner is."""
         said: list[str] = []
+        self._expire_budget_requests()
         state = self._state()
         effective = state.effective_budget(budget.provider, self._wall_clock())
         if effective is None:
@@ -11479,6 +11529,52 @@ class Scheduler:
             if asked is not None:
                 said.append(asked)
         return said
+
+    def _expire_budget_requests(self) -> None:
+        """Withdraw trusted harness budget mail before it can wake its owner.
+
+        Existing request bodies predate explicit correlation metadata. Match only
+        the harness's fixed role prefix, never another sender's claimed authority.
+        Acknowledgement and cancellation mail survive replay without a new event.
+        """
+        state = self._state()
+        for message_id, message in tuple(state.messages.items()):
+            if message.sender != HARNESS or message.acknowledged:
+                continue
+            if not isinstance(message.recipient, LineAddress):
+                continue
+            for role_id, role in state.roles.items():
+                prefix = f"Dromon asks you to prepare a handoff of role {role_id} to "
+                if not message.body.startswith(prefix):
+                    continue
+                provider = ENGINE_OF.get(self.model_of(message.recipient.line_id))
+                budget = (
+                    None
+                    if provider is None
+                    else state.effective_budget(provider, self._wall_clock())
+                )
+                if (
+                    budget is not None
+                    and budget.remaining_percent is not None
+                    and budget.remaining_percent <= role.handoff_below_percent
+                    and (
+                        budget.resets_at is None
+                        or self._wall_clock() < parse_due(budget.resets_at)
+                    )
+                ):
+                    break
+                reason = (
+                    "Budget handoff request superseded after budget reset or recovery"
+                )
+                self.acknowledge(message.recipient, message_id, reason)
+                self.send(
+                    HARNESS,
+                    message.recipient,
+                    f"Dromon withdrew budget handoff request {message_id} for role"
+                    f" {role_id}. Its budget condition no longer applies. Keep"
+                    " ownership unless you choose a voluntary handoff.",
+                )
+                break
 
     def plan_limit_reached(self, line_id: str, error: EnginePlanLimit) -> None:
         """Record what ``line_id``'s engine reported at a plan limit as its provider's
@@ -11586,6 +11682,8 @@ class Scheduler:
             format_due(now),
             window,
         )
+        if not state.accepts_budget(budget):
+            return
         if not self._append_or_say(budget, f"the budget of {provider}"):
             return
         effective = self._state().effective_budget(provider, now)
@@ -12531,6 +12629,9 @@ class Scheduler:
             note: object = args.get("note")
             to: object = args.get("to")
             back_to: object = args.get("back_to")
+            cause: object = args.get("cause", "voluntary")
+            if not isinstance(cause, str):
+                return _tool_error("cause must be voluntary or budget")
             if not isinstance(note, str):
                 return _tool_error("note must be text")
             if to is not None and not isinstance(to, str):
@@ -12538,7 +12639,9 @@ class Scheduler:
             if back_to is not None and not isinstance(back_to, str):
                 return _tool_error("back_to must be text")
             try:
-                plan, waits = self.relinquish_ownership(line_id, note, to, back_to)
+                plan, waits = self.relinquish_ownership(
+                    line_id, note, to, back_to, cause
+                )
             except LineToolRefused as error:
                 return _tool_error(str(error))
             if waits:
@@ -14156,6 +14259,14 @@ class Scheduler:
     def _begin_turn(self, line_id: str, messages: list[tuple[str, Message]]) -> None:
         """Wake ``line_id`` and deliver its mail now, then run the turn as a task.
         Priority mail leads, in the order sent, and the rest follows in its order."""
+        self._expire_budget_requests()
+        messages = [
+            (message_id, message)
+            for message_id, message in messages
+            if not self._state().messages[message_id].delivered
+        ]
+        if not messages:
+            return
         messages = sorted(messages, key=lambda item: not item[1].priority)
         wake_id = new_id("w")
         self._log.append(WakeRequested(wake_id, line_id, messages[0][0]))
