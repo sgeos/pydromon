@@ -58,6 +58,7 @@ from dromon.scheduler import StartCheckEngine, engine_config_refusal
 from dromon import checknotes
 from dromon import __version__, exits, fleet, grok, peercred, registry, restart, runs
 from dromon import credentials, evidence, mcpstates, spawn, codex, redact
+from dromon import governorstatus
 from dromon import proposals as proposal_store
 from dromon.federation import (
     MAX_OPEN_REMOTE_PEERS,
@@ -104,6 +105,8 @@ from dromon.eventlog import (
     EventLog,
     LogError,
     RestoreMismatch,
+    VERIFY_PENDING,
+    VERIFY_FAILED,
     check_snapshot,
     hold_snapshot,
     snapshot_since_held,
@@ -191,6 +194,7 @@ from dromon.model import (
     PeerOpened,
     ProjectOverridden,
     format_due,
+    OperatorInputRecorded,
     AgentAccess,
     AgentAddress,
     AgentRegistered,
@@ -357,6 +361,7 @@ class Daemon:
     """The options a successor starts with, once a restart is ready to stop."""
     relayer: OperatorRelayer | None = field(default=None, init=False)
     """The operators' relayer, once ``serve`` has made it."""
+    governor_export_error: str | None = field(default=None, init=False)
     _watches: set["asyncio.Task[None]"] = field(
         default_factory=lambda: set[asyncio.Task[None]](), init=False, repr=False
     )
@@ -461,11 +466,30 @@ class Daemon:
         return self.execute(request)
 
     async def respond_operator(self, line: bytes) -> Response:
-        """The operator socket alone permits a bounded account diagnostic."""
+        """The authenticated operator route alone records human attention.
+
+        A decoded send, answer or release request proves input even if the requested
+        action is refused. Recording precedes execution so a crash cannot perform an
+        action without attention evidence. Agents call execute directly and do not
+        pass this boundary. Reads, attachment and malformed requests do not count.
+        """
         try:
             request = decode_request(line)
         except ProtocolError:
             return self.respond(line)
+        if request.operation in (Operation.SEND, Operation.ANSWER, Operation.RELEASE):
+            try:
+                self.log.append(
+                    OperatorInputRecorded(
+                        request.operation.value, format_due(datetime.now(UTC))
+                    )
+                )
+            except (LogError, OSError, InvalidField):
+                return _refusal(
+                    request.request_id,
+                    ErrorCode.REJECTED,
+                    "operator attention could not be recorded; action not attempted",
+                )
         if request.operation is not Operation.ACCOUNT_CHECK:
             return self.respond(line)
         try:
@@ -1990,7 +2014,15 @@ class Daemon:
             check_engines(config)
         except ValueError as error:
             raise OverrideError(str(error)) from error
-        fixed = ("sandbox", "settings", "teacher", "agents", "federation", "git_ssh")
+        fixed = (
+            "sandbox",
+            "settings",
+            "teacher",
+            "agents",
+            "federation",
+            "git_ssh",
+            "governor_status_export",
+        )
         moved = [
             name
             for name in fixed
@@ -2394,6 +2426,41 @@ class Daemon:
         )
         return mismatch
 
+    def governor_status_payload(self) -> bytes | None:
+        """Take one synchronous snapshot before handing bytes to the file worker."""
+        config = self.project.governor_status_export
+        if config is None:
+            return None
+        if self.log.start.verified in (VERIFY_PENDING, VERIFY_FAILED):
+            raise governorstatus.ExportError("restored state is not verified")
+        return governorstatus.snapshot(
+            config,
+            self.log.last_seq,
+            format_due(datetime.now(UTC)),
+            self.log.last_operator_input,
+        )
+
+    async def export_governor_status(self) -> None:
+        """One worker at a time, refreshed even when every line is idle or running.
+
+        Filesystem latency cannot block the scheduling loop. The kernel may still
+        stall this worker. No timeout spawns replacement workers in that case.
+        """
+        while not self.stop_requested.is_set():
+            config = self.project.governor_status_export
+            if config is not None:
+                try:
+                    payload = self.governor_status_payload()
+                    if payload is not None:
+                        await asyncio.to_thread(
+                            governorstatus.write_export, config, self.paths, payload
+                        )
+                    self.governor_export_error = None
+                except (OSError, ValueError):
+                    self.governor_export_error = "write_failed"
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.stop_requested.wait(), timeout=30)
+
     def status(self) -> dict[str, object]:
         state = self.log.state
         open_questions = sum(
@@ -2402,6 +2469,10 @@ class Daemon:
         return {
             "daemon_version": __version__,
             "protocol_version": PROTOCOL_VERSION,
+            "governor_status_export": {
+                "enabled": self.project.governor_status_export is not None,
+                "error": self.governor_export_error,
+            },
             "pid": os.getpid(),
             "project": str(self.paths.root),
             "started_at": self.started_at,
@@ -3341,9 +3412,11 @@ async def serve(daemon: Daemon) -> None:
     verifying = asyncio.create_task(daemon.verify_restore())
     forwarding = asyncio.create_task(forwarder.run(daemon.stop_requested))
     relaying = asyncio.create_task(relayer.run(daemon.stop_requested))
+    exporting = asyncio.create_task(daemon.export_governor_status())
     scheduling.add_done_callback(watch_task("scheduler", daemon.stop_requested))
     forwarding.add_done_callback(watch_task("forwarder", daemon.stop_requested))
     relaying.add_done_callback(watch_task("relayer", daemon.stop_requested))
+    exporting.add_done_callback(watch_task("governor export", daemon.stop_requested))
     # A start stuck past its bound dumps every thread's traceback here, from a timer
     # that does not need the interpreter lock. See ``spawn.watch_starts``.
     spawn.watch_starts(sys.stderr)
@@ -3372,6 +3445,8 @@ async def serve(daemon: Daemon) -> None:
         relaying.cancel()
         with contextlib.suppress(Exception, asyncio.CancelledError):
             await relaying
+        with contextlib.suppress(Exception):
+            await exporting
         for listening in servers:
             listening.close()
         for writer in list(writers):

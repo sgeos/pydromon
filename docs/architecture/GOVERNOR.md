@@ -1,6 +1,8 @@
 # Governor Mode
 
-**Status.** Design proposal of 2026-12-01, with no implementation in this change.
+**Status.** Design proposal of 2026-12-01. The managed status export is specified in
+[GOVERNOR_STATUS.md](../protocol/GOVERNOR_STATUS.md). Collection and delegation remain
+unimplemented.
 
 **Fact.** The operator directed a governor team that delegates work across projects,
 collects issues and uses subscription quota while the operator is away.

@@ -1072,6 +1072,24 @@ class DisclosureChecked:
 
 
 @dataclass(frozen=True, slots=True)
+class OperatorInputRecorded:
+    """A decoded action request on the authenticated operator socket.
+
+    This records attention, not successful execution or human biological identity.
+    Only fixed action names and a canonical time are retained.
+    """
+
+    action: str
+    at: str
+
+    def __post_init__(self) -> None:
+        if self.action not in ("send", "answer", "release"):
+            raise InvalidField("operator input action is not supported")
+        check_text("at", self.at)
+        parse_due(self.at)
+
+
+@dataclass(frozen=True, slots=True)
 class OperatorRegistered:
     operator_id: str
 
@@ -2836,6 +2854,7 @@ type Event = (
     | LineHibernated
     | LineAwakened
     | OperatorRegistered
+    | OperatorInputRecorded
     | AgentRegistered
     | AgentRevoked
     | MessageSent
@@ -3394,6 +3413,8 @@ class State:
     """The operator's override of the machine status, while one is recorded and not
     ended. It may be past its expiry, which the reader judges by the clock. At most one,
     so the state is bounded. **Round 18, item 1.**"""
+    last_operator_input: str | None = None
+    """Latest recorded operator input time, never inferred from message text."""
 
     def holder_of(self, role_id: str) -> RoleHolder:
         """What decides ``role_id``'s terms and seats now."""
@@ -3516,6 +3537,7 @@ class State:
             dict(self.line_costs),
             dict(self.queued_runs),
             self.run_admission,
+            self.last_operator_input,
         )
 
     def line_mail(self, line_id: str) -> LineMail:
@@ -3587,6 +3609,8 @@ class State:
             case OperatorRegistered():
                 if event.operator_id in self.operators:
                     raise EventRejected(f"operator {event.operator_id} exists")
+            case OperatorInputRecorded():
+                pass
             case AgentRegistered():
                 pass
             case AgentRevoked():
@@ -3918,6 +3942,10 @@ class State:
                 self.project_overrides = event.overrides
             case OperatorRegistered():
                 self.operators.add(event.operator_id)
+            case OperatorInputRecorded():
+                self.last_operator_input = max(
+                    self.last_operator_input or event.at, event.at
+                )
             case AgentRegistered():
                 self.agents[event.agent_id] = Agent(event.access, event.token_sha256)
             case AgentRevoked():

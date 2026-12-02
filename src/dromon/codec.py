@@ -55,6 +55,7 @@ from dromon.model import (
     MessageUnconfirmed,
     MessageSent,
     OperatorRegistered,
+    OperatorInputRecorded,
     QuestionSuperseded,
     QuestionWithdrawn,
     WakeIssued,
@@ -137,6 +138,7 @@ KIND_FIELDS: Final[dict[str, tuple[str, ...]]] = {
     "line_hibernated": ("line_id",),
     "line_awakened": ("line_id",),
     "operator_registered": ("operator_id",),
+    "operator_input_recorded": ("action", "at"),
     "agent_registered": ("agent_id", "access", "token_sha256"),
     "agent_revoked": ("agent_id",),
     "message_sent": (
@@ -587,6 +589,8 @@ def _to_wire(event: Event) -> tuple[str, dict[str, object]]:
             return "project_overridden", {"overrides": event.overrides}
         case OperatorRegistered():
             return "operator_registered", {"operator_id": event.operator_id}
+        case OperatorInputRecorded():
+            return "operator_input_recorded", {"action": event.action, "at": event.at}
         case AgentRegistered():
             return "agent_registered", {
                 "agent_id": event.agent_id,
@@ -1033,6 +1037,8 @@ def _from_wire(kind: str, data: dict[str, object]) -> Event:
             return ProjectOverridden(_str(data, "overrides"))
         case "operator_registered":
             return OperatorRegistered(_str(data, "operator_id"))
+        case "operator_input_recorded":
+            return OperatorInputRecorded(_str(data, "action"), _str(data, "at"))
         case "agent_registered":
             return AgentRegistered(
                 _str(data, "agent_id"),
