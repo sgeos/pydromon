@@ -1019,6 +1019,7 @@ HANDLED_SYSTEM_SUBTYPES: Final = frozenset(
         "hook_started",
         "hook_response",
         "session_state_changed",
+        "session_title_changed",
         "status",
         "api_retry",
         "thinking_tokens",
