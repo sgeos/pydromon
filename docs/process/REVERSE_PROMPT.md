@@ -4,47 +4,62 @@
 
 A state file, overwritten whole after each task.
 
-## 2026-11-22, round 20, the other project first, all known issues and drivers
+## 2026-12-02, round 21, the other project first, governor mode, all known issues
 
-**The other project.** Every message it sent after 2026-11-06 had gone unread, because
-the interline tool's `inbox` shows only the oldest twenty unacknowledged messages and
-pydromon acknowledged none. The operator's session read all 213 through the store,
-triaged them with six agents, acknowledged them, and answered requests 536, 539, 548 and
-570. Its Codex lines were blocked by three pydromon defects, now fixed on main.
+**The other project.** It upgraded to `d703cb3` on 2026-11-22, its upgrade check passed
+and its account check answered. Its 26 later notices were read and acknowledged. Its
+next stage needed three things from the declared run registry, and pull request 195
+provides them. A command can carry a policy naming the lines and roles that may start
+it. The registry reloads without a restart. A receipt records which main checkout a
+fixed command ran against. The upgrade check's output is also bounded. Nothing of ours
+blocks it. It was told of each new main in messages 628 to 631, and to upgrade to
+`4429a16` or later.
 
-- **An oversized resume frame**, "Separator is not found, and chunk exceed the limit",
-  held its Lead, Core and Review lines. Resumes now request `excludeTurns`, an oversized
-  frame ends the turn recoverably, and unsubmitted mail is requeued. Pull request 185.
-- **The listing context.** Servers were listed in the daemon's directory and overridden
-  in the worktree's. They are now listed in each line's context, and Codex is resolved
-  only outside line-writable roots. Pull request 183.
-- **The account failure.** The other project bisected it to one bare
-  `mcp_servers.S.enabled=false` for a server its project configuration defines. Disable
-  overrides are now complete placeholder tables, which the operator confirmed live from
-  its directory. Pull requests 188 and 189. The operator's session had first called this a
-  transient provider failure, which was wrong.
-- **Also for it.** An upgrade check that warns for dormant Grok profiles, 182. A no-model
-  account check, 184. Counter epochs, 186.
+**Governor mode.** The operator chose authority scoped by a written policy per project
+and spending from an operator backlog within daily caps. The design is
+`docs/architecture/GOVERNOR.md`, pull request 194, reviewed twice by two reviewers and
+revised to answer every finding. Phase 1 observes only and spends no quota. Each
+managed daemon may export a status file with its last authenticated human input, 198.
+A deterministic collector reads allowlisted relay files and exports and detects
+attention drought, and its digest is delivered through the operator's relays and shown
+by `dromon governor status` and `digest`, 199. Phases 2 to 8 are not started. The
+operator has not yet decided whether the governor may answer free-text questions.
 
-**Drivers.** Gemini 4 Neon, released 2026-11-18, has a Pi driver. Cursor Agent and
-Antigravity list no identifier for it locally. No other pertinent release since
-2026-11-19.
+**Also merged.** Gates now run on an immutable snapshot of the tree with a fixed
+environment, refuse secret inputs, and fail if the snapshot changed, 200. That was every
+line's top request for two rounds. Live gates through the restarted daemon then found
+three regressions in it, each fixed, 203 to 205, and a full gate through the daemon
+passed on `4429a16`. Stale budget handoffs now lapse, and two production
+races are closed, 197. The engine check shows the daemon's own notes again, and Claude
+Code's title message is handled, 196.
 
-**Team.** From 2026-11-22T07:14Z OpenAI seats own every role, grok-review is
-hibernated, and Anthropic seats are fallback only through round 21.
+**Security.** audit-astra found that the operator relay writer appended through a
+pre-existing hard link, and audit then found that the daemon truncated a line's scratch
+file through one. Every daemon and client truncating or appending write now refuses a
+multiply linked file on its descriptor, 201. A probe in the operator's own sandboxed
+session found that Claude Code's sandbox refuses to make such a link. Codex's sandbox
+was not tested.
 
-**Experience reports.** All seven OpenAI seats reported SATISFIED, in each worktree's
-`tmp/reports`. Every confinement check was denied. The operator's report is in the main
-checkout's `tmp/reports`. Their top requests were immutable gate snapshots and visible
-queued-run lifecycles.
+**Reviews.** Every branch had an independent review, and each review found something
+real. Examples are a digest that would have been mailed every interval, an inherited
+environment that could change a gate's test selection, a revocation race in the
+registry, and receipt wording that claimed more than a snapshot run tested.
 
-**Found broken and fixed.** After pull request 188 every Codex line failed its start check, because the
-isolation check required a null runtime status and an `enabled` field, and inside a thread
-Codex 0.171.0 reports a disabled server as "disabled" with no such field. The operator's
-brief had specified the null status from a probe made without a thread. `dromon restart`
-refused the new code, so the running daemon was untouched. The fix was verified live on
-all seven Codex lines before merge.
+**Team.** OpenAI seats owned every role. audit-astra's Codex turns failed three times
+on 2026-12-02. The Codex transcript showed the cause, a content safety refusal of its
+security probes, which Dromon had not recorded. Dromon now records it, 202. The audit
+role ran its security reviews on its Claude seat as the allowed fallback and returns to
+audit-astra at the end of the round. Whether an OpenAI seat can hold audit is the
+operator's decision.
 
-**Not verified.** The other project has not upgraded, so no fix has run there. GitHub's
-macOS runners delayed every merge by hours, and local full gates were often held by
-memory pressure, so several merges rested on continuous integration and sandbox gates.
+**Drivers.** No pertinent model was released publicly between 2026-11-22 and
+2026-12-01, so the drivers are unchanged.
+
+**Experience reports.** All seven seats reported. Five were SATISFIED. runtime-sol and
+capabilities-sol were NOT SATISFIED, because immutable gate snapshots were not yet live
+in the running daemon. The daemon now runs them. The operator's report is in the main
+checkout's `tmp/reports`.
+
+**Not verified.** No governor digest has been delivered from a real managed project.
+The other project has not run any round 21 commit. Codex's sandbox was not tested for
+hard link creation.
