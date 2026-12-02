@@ -732,6 +732,51 @@ def test_the_override_is_an_operator_command_through_the_client(
     assert rig.log.state.run_admission is None
 
 
+@pytest.mark.parametrize("snapshot", [None, "/private/run/input"])
+@pytest.mark.parametrize(
+    ("dirty", "state"),
+    [
+        (None, "uncommitted state unknown"),
+        (0, "clean tree"),
+        (2, "2 changed or untracked paths"),
+    ],
+)
+def test_receipt_distinguishes_source_observations_from_snapshot_input(
+    snapshot: str | None, dirty: int | None, state: str
+) -> None:
+    from dromon import cli
+
+    view: dict[str, object] = {
+        "workdir_commit": "a" * 40,
+        "dirty_paths": dirty,
+        "tree": "source-digest",
+        "snapshot": snapshot,
+        "snapshot_digest": "b" * 64 if snapshot else None,
+        "snapshot_integrity": "unchanged" if snapshot else None,
+        "covers_snapshot": snapshot is not None,
+    }
+    details = cli._receipt_details(view)  # pyright: ignore[reportPrivateUsage]
+    source = f"worktree commit {'a' * 40}, {state}"
+    if snapshot is not None:
+        assert f"tested: snapshot {snapshot}" in details
+        assert f"snapshot SHA-256: {'b' * 64}" in details
+        assert "snapshot integrity: unchanged" in details
+        assert f"source observations before capture: {source}" in details
+        assert "source tree digest before capture: source-digest" in details
+        assert not any(line.startswith("tested: worktree") for line in details)
+    else:
+        assert f"tested: {source} as it started" in details
+        assert "tree digest: source-digest" in details
+        assert not any("before capture" in line for line in details)
+
+
+def test_commit_receipt_keeps_its_tested_checkout_wording() -> None:
+    from dromon import cli
+
+    details = cli._receipt_details({"commit": "a" * 40})  # pyright: ignore[reportPrivateUsage]
+    assert details == [f"tested: commit {'a' * 40}, checked out by the daemon, clean"]
+
+
 def test_the_run_view_of_the_operator_shows_the_receipt(rig: OverrideRig) -> None:
     from dromon import cli
 

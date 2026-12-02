@@ -2646,6 +2646,7 @@ def _receipt_details(view: dict[str, object]) -> list[str]:
     the output's final line, which are the output's own claim."""
     details: list[str] = []
     if view.get("snapshot") is not None:
+        details.append(f"tested: snapshot {view['snapshot']}")
         integrity = view.get("snapshot_integrity") or "unknown"
         details.append(f"snapshot integrity: {integrity}")
         if view.get("covers_snapshot") is not True:
@@ -2669,9 +2670,16 @@ def _receipt_details(view: dict[str, object]) -> list[str]:
             else f"{dirty} changed or untracked paths"
         )
         at = "no commit recorded" if worktree_commit is None else f"{worktree_commit}"
-        details.append(f"tested: worktree commit {at}, {state} as it started")
         tree = view.get("tree")
-        details.append(f"tree digest: {'none recorded' if tree is None else tree}")
+        digest = "none recorded" if tree is None else tree
+        if view.get("snapshot") is not None:
+            details.append(
+                f"source observations before capture: worktree commit {at}, {state}"
+            )
+            details.append(f"source tree digest before capture: {digest}")
+        else:
+            details.append(f"tested: worktree commit {at}, {state} as it started")
+            details.append(f"tree digest: {digest}")
     admitted = view.get("admitted_by")
     if admitted is not None:
         details.append(f"admitted by the override of operator {admitted}")
