@@ -23,7 +23,7 @@ from dromon.agents import DAEMON_TOOLS
 from dromon.configview import Overrides
 from dromon.daemon import Daemon, ProjectMismatch, apply_roles, check_roles
 from dromon.driver import Strategy
-from dromon.eventlog import EventLog
+from dromon.eventlog import EventLog, read_entries
 from dromon.lineconfig import LineConfig, WorkdirAccess, encode_config
 from dromon.model import (
     EventRejected,
@@ -38,6 +38,7 @@ from dromon.model import (
     OwnershipCause,
     OwnershipChanged,
     QuestionStatus,
+    RunRegistryReloaded,
     RoleDeclared,
     RoleHeld,
     RoleHolder,
@@ -628,7 +629,8 @@ def test_a_reload_leaves_a_role_an_operator_changed_and_says_so(
     assert response.ok, response.error_message
     before = reloads.log.last_seq
     notices = reloads.reload(CORE)
-    assert reloads.log.last_seq == before
+    added = [entry.event for entry in read_entries(reloads.log.path)[before:]]
+    assert [type(event) for event in added] == [OperatorRegistered, RunRegistryReloaded]
     assert reloads.log.state.roles["core"].handoff_seconds == 900
     assert len(notices) == 1
     assert "role core was changed by @ben" in notices[0]
@@ -665,7 +667,8 @@ def test_a_reload_does_not_declare_a_retired_role_and_says_so(
     assert response.ok, response.error_message
     before = reloads.log.last_seq
     notices = reloads.reload(CORE)
-    assert reloads.log.last_seq == before
+    added = [entry.event for entry in read_entries(reloads.log.path)[before:]]
+    assert [type(event) for event in added] == [OperatorRegistered, RunRegistryReloaded]
     assert "core" not in reloads.log.state.roles
     assert notices == [
         f"role core was retired by @ana at {AT}, and a role identifier is never"

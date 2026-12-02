@@ -110,6 +110,7 @@ def test_scheduler_runs_the_start_time_snapshot(
     import sys
 
     from dromon.model import RunStarted
+    from dromon.runregistry import RunPolicy
     from dromon import runs
     from test_queue_same_tree import project
     from test_queued_runs import Rig
@@ -132,6 +133,7 @@ def test_scheduler_runs_the_start_time_snapshot(
                 )
             },
             slot_lease="slot",
+            policies={"gate": RunPolicy(("alpha",))},
         )
         (source / "new").write_text("queued input")
         if queued:
@@ -144,6 +146,13 @@ def test_scheduler_runs_the_start_time_snapshot(
         else:
             started = asyncio.run(rig.scheduler.start_run("alpha", "gate", "none"))
         assert isinstance(started, RunStarted)
+        assert started.authorization == "runs.policies.gate:line:alpha"
+        assert started.config_digest == rig.scheduler.run_config_digest()
+        assert started.execution_dir == started.snapshot
+        assert started.main_dir == str(source.resolve())
+        assert started.main_commit is not None
+        assert started.main_tree is not None
+        assert started.interpreter == sys.executable
         assert started.snapshot is not None
         assert started.snapshot_digest is not None
         assert started.environment_names is not None

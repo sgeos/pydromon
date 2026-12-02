@@ -1,0 +1,2 @@
+The state retains the latest authenticated operator input timestamp from the new
+operator_input_recorded event. Snapshots made without this field are not reused.

@@ -181,6 +181,7 @@ from dromon.handoff import Handoff
 from dromon.handoff import select as select_handoff
 from dromon import requestkeys, sessionname
 from dromon import commitruns, machinestatus, runparams, runs
+from dromon import runregistry
 from dromon.protocol import RUNS_BUDGET_BYTES, RUNS_LIMIT_DEFAULT
 from dromon.engine_environment import BASE_ENVIRONMENT, allowlisted
 from dromon.requestkeys import (
@@ -1098,6 +1099,12 @@ BRIEF_UNTRUSTED: Final = (
 RELINQUISH_OWNERSHIP_SCHEMA: Final[dict[str, object]] = {
     "type": "object",
     "properties": {
+        "cause": {
+            "type": "string",
+            "enum": ["voluntary", "budget"],
+            "description": "Use budget when answering a budget handoff request."
+            " The current budget is checked again. Default voluntary.",
+        },
         "note": {
             "type": "string",
             "description": "The handoff note, on the template in ROLES.md, at most"
@@ -1969,6 +1976,8 @@ class _RunStart:
     environment: dict[str, str]
     admitted_by: str | None = None
     """The operator whose override admitted the run, for its receipt."""
+    role_id: str | None = None
+    """The scope checked before preparation began."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -3054,6 +3063,9 @@ class Scheduler:
         self._facts_told: dict[str, str] = {}
         """Background process scans started during recovery, kept until they finish."""
         self._run_commands: dict[str, tuple[str, ...]] = {}
+        self._run_policies: dict[str, runregistry.RunPolicy] = {}
+        self._registry_busy = 0
+        self._run_registry_initialized = False
         """The commands the project declares for runs, by name."""
         self._commit_commands: dict[str, tuple[str, ...]] = {}
         """Round 14, item 1. The commands a line may start on a commit it names."""
@@ -3213,7 +3225,9 @@ class Scheduler:
         from a shape that may move a role, which a seat's own recovery may rest on
         while the hold lasts. In memory, so after a restart only the provider budget
         the limit recorded as 0 percent shows that an owner cannot act."""
-        self._relinquish_pending: dict[str, tuple[str, str | None, str | None]] = {}
+        self._relinquish_pending: dict[
+            str, tuple[str, str | None, str | None, str]
+        ] = {}
         """The handoff each owner asked for inside its own turn, as its note, ``to``
         and ``back_to``, applied when that turn ends. In memory only, so a daemon
         that stops during the turn loses the request, and the line keeps its role,
@@ -5840,14 +5854,16 @@ class Scheduler:
         parameters: Mapping[str, Mapping[str, runparams.RunParameter]] | None = None,
         slot_lease: str | None = None,
         queue_max_age_seconds: int = DEFAULT_QUEUE_MAX_AGE_SECONDS,
+        policies: Mapping[str, runregistry.RunPolicy] | None = None,
+        check_only: bool = False,
     ) -> None:
         """Declare the commands lines may start as runs, and the commit commands
         with the refs their commits must be in, as the project file does at start
-        and reload. A run already started is unaffected. **Task of 2026-11-05, item
-        3.** ``parameters`` gives each command's parameters, which the project file
-        has checked against its placeholders. A command's placeholders and
-        parameters are checked again here, so a caller that is not the project file
-        cannot declare a placeholder without a pattern."""
+        and reload. Changes affecting an open or queued command are refused.
+        **Task of 2026-11-05, item 3.** ``parameters`` gives each command's
+        parameters, which the project file has checked against its placeholders.
+        A command's placeholders and parameters are checked again here. A caller
+        outside the project parser cannot declare a placeholder without a pattern."""
         commands_given = {name: tuple(argv) for name, argv in commands.items()}
         commits_given = {
             name: tuple(argv) for name, argv in (commit_commands or {}).items()
@@ -5857,12 +5873,85 @@ class Scheduler:
         }
         for name, argv in {**commands_given, **commits_given}.items():
             runparams.check_declared(argv, declared.get(name, {}))
+        next_policies = dict(policies or {})
+        if set(next_policies) - set(commands_given) - set(commits_given):
+            raise runs.RunRefused("a run policy names no declared command")
+        changed = {
+            name
+            for name in set(self._run_commands)
+            | set(self._commit_commands)
+            | set(commands_given)
+            | set(commits_given)
+            if (
+                self._run_commands.get(name),
+                self._commit_commands.get(name),
+                self._run_parameters.get(name),
+                self._run_policies.get(name),
+                self._commit_refs,
+                self._run_slot,
+                self._queue_max_age,
+            )
+            != (
+                commands_given.get(name),
+                commits_given.get(name),
+                declared.get(name),
+                next_policies.get(name),
+                tuple(commit_refs),
+                slot_lease,
+                queue_max_age_seconds,
+            )
+        }
+        if (
+            self._run_registry_initialized
+            and changed
+            and (
+                self._registry_busy
+                or any(
+                    run.started.command in changed and run.blocks
+                    for run in self._state().runs.values()
+                )
+                or any(
+                    entry.command in changed
+                    for entry in self._state().queued_runs.values()
+                )
+            )
+        ):
+            raise runs.RunRefused(
+                "cannot change a command while its run is open or starting"
+            )
+        if check_only:
+            return
         self._run_commands = commands_given
         self._commit_commands = commits_given
         self._commit_refs = tuple(commit_refs)
         self._run_parameters = declared
         self._run_slot = slot_lease
         self._queue_max_age = queue_max_age_seconds
+        self._run_policies = next_policies
+        self._run_registry_initialized = True
+
+    def run_config_digest(self) -> str:
+        """The registry that authorizes and resolves supervised commands."""
+        return runregistry.fingerprint(
+            self._run_commands,
+            self._commit_commands,
+            self._commit_refs,
+            self._run_parameters,
+            self._run_slot,
+            self._queue_max_age,
+            self._run_policies,
+        )
+
+    def _run_authorization(self, line_id: str, command: str) -> str:
+        policy = self._run_policies.get(command)
+        if policy is None:
+            return "legacy-unrestricted"
+        if line_id in policy.lines:
+            return f"runs.policies.{command}:line:{line_id}"
+        role = self._run_role(line_id)
+        if role is not None and role in policy.roles:
+            return f"runs.policies.{command}:role:{role}"
+        raise runs.RunRefused(f"runs.policies.{command} does not allow line {line_id}")
 
     def _run_role(self, line_id: str) -> str | None:
         seat = self._state().seats.get(line_id)
@@ -6001,6 +6090,8 @@ class Scheduler:
                     "a run of yours is queued, so no other starts:"
                     f" {self._queue_line(waiting)}"
                 )
+        self._run_authorization(line_id, command)
+        config_digest = self.run_config_digest()
         try:
             prepared = runparams.prepare(
                 self._run_argv(command, commit),
@@ -6010,6 +6101,10 @@ class Scheduler:
             argv = await runparams.match(prepared)
         except runparams.ParameterRefused as error:
             raise runs.RunRefused(str(error)) from error
+        if config_digest != self.run_config_digest():
+            raise runs.RunRefused(
+                "run registry changed during parameter validation, retry"
+            )
         refusal = self._run_refusal(line_id, writes=commit is None)
         if refusal is not None:
             raise runs.RunRefused(refusal)
@@ -6038,17 +6133,20 @@ class Scheduler:
                 content = (
                     None if commit is not None else await self._content_of(line_id)
                 )
+                if config_digest != self.run_config_digest():
+                    raise runs.RunRefused("run registry changed while queuing, retry")
+                self._run_authorization(line_id, command)
                 return self._enqueue_run(
                     line_id, command, previous, commit, arguments, waits, content
                 )
         admitted_by = self._gate_start(line_id)
-        if admitted_by is None:
-            return await self._start_checked(line_id, command, latest_id, argv, commit)
+        self._registry_busy += 1
         try:
             return await self._start_checked(
                 line_id, command, latest_id, argv, commit, admitted_by
             )
         finally:
+            self._registry_busy -= 1
             self._admission_starting.discard(line_id)
 
     def _gate_start(self, line_id: str) -> str | None:
@@ -6111,6 +6209,7 @@ class Scheduler:
             workdir,
             environment,
             admitted_by,
+            self._run_role(line_id),
         )
         if commit is None:
             return await self._launch_run(start, None)
@@ -6559,6 +6658,15 @@ class Scheduler:
                 snapshot_digest = captured.digest
                 tree = snapshot_digest
                 content = await asyncio.to_thread(_content_or_none, command_dir)
+        main_dir = None if self._root is None else str(self._root.resolve())
+        main_head = None if self._root is None else read_head_commit(self._root)
+        if main_head is not None and COMMIT_PATTERN.fullmatch(main_head) is None:
+            main_head = None
+        main_tree = (
+            None
+            if self._root is None
+            else (await asyncio.to_thread(_tree_state, self._root))[0]
+        )
         if checkout is not None:
             # A fresh private home, so the commit's code finds none of the
             # operator's settings, credentials or caches by its home. It is not a
@@ -6590,6 +6698,24 @@ class Scheduler:
                 # Review of round 17, finding 1. Built inside the guard, so a
                 # validation error here ends the supervisor and does not leave it to
                 # the collector.
+                # The scheduler mutates configuration and the log on one event
+                # loop. This final check and append contain no await, so they are
+                # one critical section with respect to permission changes. A port
+                # with concurrent writers must hold their shared lock here.
+                authorization = self._run_authorization(line_id, command)
+                refusal = self._run_refusal(line_id, writes=commit is None)
+                if refusal is not None:
+                    raise runs.RunRefused(refusal)
+                if self._run_role(line_id) != start.role_id:
+                    raise runs.RunRefused("run role changed during preparation, retry")
+                try:
+                    current_workdir = Path(os.path.realpath(self._workdir_of(line_id)))
+                except LineToolRefused as error:
+                    raise runs.RunRefused(str(error)) from error
+                if current_workdir != workdir:
+                    raise runs.RunRefused(
+                        "run working directory changed during preparation, retry"
+                    )
                 started = RunStarted(
                     run_id,
                     line_id,
@@ -6609,6 +6735,13 @@ class Scheduler:
                     dirty,
                     start.admitted_by,
                     content,
+                    authorization,
+                    self.run_config_digest(),
+                    str(command_dir or workdir),
+                    main_head,
+                    main_tree,
+                    sys.executable,
+                    main_dir,
                     str(command_dir) if snapshot_digest is not None else None,
                     snapshot_digest,
                     ",".join(sorted(environment))
@@ -7099,7 +7232,10 @@ class Scheduler:
         """Start the reconciliation asked for while the last was under way."""
         if self._run_recheck:
             self._run_recheck = False
-            self.check_runs()
+            # Shutdown cancels outstanding checks. Starting another from their
+            # callbacks would escape the loop's cancellation pass.
+            if not _task.cancelled():
+                self.check_runs()
 
     async def fresh_runs(self) -> None:
         """Reconcile the runs now and wait for it, so what follows reads every end
@@ -11272,7 +11408,12 @@ class Scheduler:
         )
 
     def relinquish_ownership(
-        self, line_id: str, note: str, to: str | None, back_to: str | None
+        self,
+        line_id: str,
+        note: str,
+        to: str | None,
+        back_to: str | None,
+        cause: str = "voluntary",
     ) -> tuple[Plan, bool]:
         """``line_id`` gives its role up with the handoff note ``note``, as
         ``roles.plan_relinquish`` decides, and returns the plan with whether it waits.
@@ -11292,8 +11433,9 @@ class Scheduler:
         if line_id in self._relinquish_pending:
             raise LineToolRefused("a handoff already waits for this turn to end")
         plan = self._plan_relinquish(line_id, note, to, back_to)
+        self._check_handoff_cause(line_id, plan.role_id, cause)
         if line_id in self._running:
-            self._relinquish_pending[line_id] = (note, to, back_to)
+            self._relinquish_pending[line_id] = (note, to, back_to, cause)
             return plan, True
         self._append_plan(plan)
         self._ownership_moved(plan)
@@ -11330,9 +11472,10 @@ class Scheduler:
         pending = self._relinquish_pending.pop(line_id, None)
         if pending is None:
             return
-        note, to, back_to = pending
+        note, to, back_to, cause = pending
         try:
             plan = self._plan_relinquish(line_id, note, to, back_to)
+            self._check_handoff_cause(line_id, plan.role_id, cause)
         except LineToolRefused as error:
             said = (
                 f"Dromon did not make the handoff {line_id} asked for in its turn,"
@@ -11343,6 +11486,31 @@ class Scheduler:
             return
         self._append_plan(plan)
         self._ownership_moved(plan)
+
+    def _check_handoff_cause(self, line_id: str, role_id: str, cause: str) -> None:
+        if cause not in ("voluntary", "budget"):
+            raise LineToolRefused("cause must be voluntary or budget")
+        if cause == "budget":
+            provider = ENGINE_OF.get(self.model_of(line_id))
+            budget = (
+                None
+                if provider is None
+                else self._state().effective_budget(provider, self._wall_clock())
+            )
+            if (
+                budget is not None
+                and budget.remaining_percent is not None
+                and budget.remaining_percent
+                > self._state().roles[role_id].handoff_below_percent
+                and (
+                    budget.resets_at is None
+                    or self._wall_clock() < parse_due(budget.resets_at)
+                )
+            ):
+                raise LineToolRefused(
+                    "the budget handoff request has lapsed because the current"
+                    " budget is above the role's threshold"
+                )
 
     def take_ownership(self, line_id: str, reason: str) -> tuple[Plan, str]:
         """``line_id`` takes its role for itself, on a ground the harness observes,
@@ -11514,6 +11682,10 @@ class Scheduler:
             role.owner is None
             or budget.remaining_percent is None
             or not below_handoff_threshold(role, budget)
+            or (
+                budget.resets_at is not None
+                and parse_due(budget.resets_at) <= self._wall_clock()
+            )
         ):
             return None
         if (budget.provider, role_id) in self._state().budget_handoffs:
@@ -11535,6 +11707,8 @@ class Scheduler:
             f"Dromon asks you to prepare a handoff of role {role_id} to {to}, since"
             f" {stated}. Leave the work in order and run the gate, then call"
             f" relinquish_ownership with to set to {to} and a handoff note."
+            " Set cause to budget. Recheck the budget before acting on this"
+            " request, which lapses when its budget window resets or recovers."
             f" {HANDOFF_TEMPLATE} If you cannot hand it over now, tell the operator"
             " why.",
         )
@@ -11558,6 +11732,7 @@ class Scheduler:
         prepare a handoff when it is below the role's threshold. An owner with a turn
         in flight is failed over once that turn ends, as every owner is."""
         said: list[str] = []
+        self._expire_budget_requests()
         state = self._state()
         effective = state.effective_budget(budget.provider, self._wall_clock())
         if effective is None:
@@ -11581,6 +11756,52 @@ class Scheduler:
             if asked is not None:
                 said.append(asked)
         return said
+
+    def _expire_budget_requests(self) -> None:
+        """Withdraw trusted harness budget mail before it can wake its owner.
+
+        Existing request bodies predate explicit correlation metadata. Match only
+        the harness's fixed role prefix, never another sender's claimed authority.
+        Acknowledgement and cancellation mail survive replay without a new event.
+        """
+        state = self._state()
+        for message_id, message in tuple(state.messages.items()):
+            if message.sender != HARNESS or message.acknowledged:
+                continue
+            if not isinstance(message.recipient, LineAddress):
+                continue
+            for role_id, role in state.roles.items():
+                prefix = f"Dromon asks you to prepare a handoff of role {role_id} to "
+                if not message.body.startswith(prefix):
+                    continue
+                provider = ENGINE_OF.get(self.model_of(message.recipient.line_id))
+                budget = (
+                    None
+                    if provider is None
+                    else state.effective_budget(provider, self._wall_clock())
+                )
+                if (
+                    budget is not None
+                    and budget.remaining_percent is not None
+                    and budget.remaining_percent <= role.handoff_below_percent
+                    and (
+                        budget.resets_at is None
+                        or self._wall_clock() < parse_due(budget.resets_at)
+                    )
+                ):
+                    break
+                reason = (
+                    "Budget handoff request superseded after budget reset or recovery"
+                )
+                self.acknowledge(message.recipient, message_id, reason)
+                self.send(
+                    HARNESS,
+                    message.recipient,
+                    f"Dromon withdrew budget handoff request {message_id} for role"
+                    f" {role_id}. Its budget condition no longer applies. Keep"
+                    " ownership unless you choose a voluntary handoff.",
+                )
+                break
 
     def plan_limit_reached(self, line_id: str, error: EnginePlanLimit) -> None:
         """Record what ``line_id``'s engine reported at a plan limit as its provider's
@@ -11688,6 +11909,8 @@ class Scheduler:
             format_due(now),
             window,
         )
+        if not state.accepts_budget(budget):
+            return
         if not self._append_or_say(budget, f"the budget of {provider}"):
             return
         effective = self._state().effective_budget(provider, now)
@@ -12633,6 +12856,9 @@ class Scheduler:
             note: object = args.get("note")
             to: object = args.get("to")
             back_to: object = args.get("back_to")
+            cause: object = args.get("cause", "voluntary")
+            if not isinstance(cause, str):
+                return _tool_error("cause must be voluntary or budget")
             if not isinstance(note, str):
                 return _tool_error("note must be text")
             if to is not None and not isinstance(to, str):
@@ -12640,7 +12866,9 @@ class Scheduler:
             if back_to is not None and not isinstance(back_to, str):
                 return _tool_error("back_to must be text")
             try:
-                plan, waits = self.relinquish_ownership(line_id, note, to, back_to)
+                plan, waits = self.relinquish_ownership(
+                    line_id, note, to, back_to, cause
+                )
             except LineToolRefused as error:
                 return _tool_error(str(error))
             if waits:
@@ -14258,6 +14486,14 @@ class Scheduler:
     def _begin_turn(self, line_id: str, messages: list[tuple[str, Message]]) -> None:
         """Wake ``line_id`` and deliver its mail now, then run the turn as a task.
         Priority mail leads, in the order sent, and the rest follows in its order."""
+        self._expire_budget_requests()
+        messages = [
+            (message_id, message)
+            for message_id, message in messages
+            if not self._state().messages[message_id].delivered
+        ]
+        if not messages:
+            return
         messages = sorted(messages, key=lambda item: not item[1].priority)
         wake_id = new_id("w")
         self._log.append(WakeRequested(wake_id, line_id, messages[0][0]))
@@ -17849,6 +18085,13 @@ def _run_view(
         "workdir_commit": started.workdir_commit,
         "dirty_paths": started.dirty_paths,
         "admitted_by": started.admitted_by,
+        "authorization": started.authorization,
+        "config_digest": started.config_digest,
+        "execution_dir": started.execution_dir,
+        "main_dir": started.main_dir,
+        "main_commit": started.main_commit,
+        "main_tree": started.main_tree,
+        "interpreter": started.interpreter,
         "workdir": started.workdir,
         "output_file": started.output_file,
         "pid": started.pid,
@@ -18049,6 +18292,15 @@ def _run_line(run: Run) -> str:
         head += f", private snapshot SHA-256 {started.snapshot_digest}"
     if started.environment_names is not None:
         head += f", environment names {started.environment_names}"
+    if started.execution_dir is not None:
+        head += (
+            f", execution checkout {started.execution_dir},"
+            f" main checkout {started.main_dir}"
+            f" at commit {started.main_commit}, tree {started.main_tree},"
+            f" supervisor interpreter {started.interpreter},"
+            f" run registry {started.config_digest},"
+            f" authorized by {started.authorization}"
+        )
     ended = run.ended
     if ended is None:
         return f"{head}, still running as process {started.pid}"

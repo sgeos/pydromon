@@ -96,6 +96,7 @@ Each event has a kind and fields, all required. An optional value is written as 
 | `line_hibernated` | `line_id` | The line exists and is not hibernated. The daemon starts no turn of the line until it is awakened, and its mail, session and pending scheduled wake are kept, as [`PRIORITY.md`](PRIORITY.md) specifies. Only an operator's `hibernate` records it. Added on 2026-10-27. A log written before the rename of the same day holds it as `line_muted`, which still decodes as `line_hibernated` |
 | `line_awakened` | `line_id` | The line exists and is hibernated. Ends the hibernation. Only an operator's `awaken` records it. Added on 2026-10-27. A log written before the rename holds it as `line_unmuted`, which still decodes as `line_awakened` |
 | `operator_registered` | `operator_id` | The operator does not exist |
+| `operator_input_recorded` | `action`, one of `send`, `answer`, `release`, and `at`, canonical Coordinated Universal Time in `YYYY-MM-DDTHH:MM:SSZ` form | Always. Retains the maximum recorded input timestamp. Only a decoded request on the authenticated operator socket records it, before attempting the action. Refusal of the action does not negate attention. Reads, line and agent requests, relay delivery and quoted text never record it. Added on 2026-12-01. Older daemons refuse this kind |
 | `agent_registered` | `agent_id`, `access`, `token_sha256` | Always. Registers the agent, or replaces its access and digest and restores it if revoked. A token itself is never stored |
 | `agent_revoked` | `agent_id` | The agent exists and is not revoked |
 | `message_sent` | `message_id`, `sender` and `recipient` addresses, `kind`, `body` text, `choices`, `reply_to` message identifier or `null`, `request`, present only for a keyed call, and `asks_reply` boolean, present only when the sender said, and only on a note | See the message rules below. A `request` is an object of `key` and `digest`, the request key of the `send_message` or `ask_operator` call that sent it and the SHA-256 digest of the call's other arguments. The harness and a firing wake give none, and the key must not be one its party already keeps for that tool. It is kept as the key's act, at most 256 per party and tool, the oldest forgotten first |
@@ -992,3 +993,19 @@ release event cannot recover a holder that was already removed.
 The newest-role journal index is derived after replay and is absent from the wire
 format and snapshots.
 
+
+## Run registry audit and provenance
+
+**Round 21.** `run_registry_reloaded` records `operator_id`, `previous_digest`,
+`config_digest` and `reloaded_at`. The operator must be registered. Both digests
+are full SHA-256 hexadecimal strings. Application changes no replayed registry
+state. The operator file supplies the registry at startup. The event is an audit
+record of an installation in that daemon.
+
+`run_started` gains nullable `authorization`, `config_digest`, `execution_dir`,
+`main_dir`, `main_commit`, `main_tree` and `interpreter`. Missing fields decode as
+null, and null fields are omitted when encoded. The commit uses the existing full
+commit syntax. Registry and tree digests use SHA-256. Text fields retain the task
+path byte bound. [Supervised Runs](../architecture/RUNS.md) defines their evidence
+limits and the supervisor interpreter distinction. These fields and the new audit
+kind require the branch rollback floor.

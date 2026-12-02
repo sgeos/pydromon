@@ -919,13 +919,18 @@ def test_the_check_and_the_claim_of_the_one_run_rule_have_no_await_between_them(
     assert not any(isinstance(node, ast.Await) for node in ast.walk(body[index])), (
         "the call of _gate_start must not itself await"
     )
-    follow = body[index + 1 : index + 3]
-    assert isinstance(follow[0], ast.If), "the early return follows the claim"
-    assert not any(isinstance(node, ast.Await) for node in ast.walk(follow[0].test))
-    assert isinstance(follow[1], ast.Try), "the release is the next statement"
+    tail = body[index + 1 :]
+    release_index = next(i for i, node in enumerate(tail) if isinstance(node, ast.Try))
+    assert not any(
+        isinstance(node, suspending)
+        for statement in tail[:release_index]
+        for node in ast.walk(statement)
+    ), "no suspension may separate the claim and its release guard"
+    release = tail[release_index]
+    assert isinstance(release, ast.Try)
     discards = [
         node
-        for node in ast.walk(ast.Module(body=follow[1].finalbody, type_ignores=[]))
+        for node in ast.walk(ast.Module(body=release.finalbody, type_ignores=[]))
         if isinstance(node, ast.Attribute) and node.attr == "discard"
     ]
     assert discards, "the try must release the claim in its finally"

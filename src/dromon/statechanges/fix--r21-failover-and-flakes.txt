@@ -1,0 +1,1 @@
+Acknowledging trusted harness budget handoff requests clears their provider and role suppression. Budget window snapshots that are expired at observation time, older by observation time, or from an earlier reset generation do not replace current state.

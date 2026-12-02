@@ -440,6 +440,8 @@ def test_a_change_of_the_working_directory_drops_the_queued_run(
 def test_a_start_that_the_run_refuses_is_dropped_with_its_reason(rig: Rig) -> None:
     queued = rig.queue()
     rig.set_level("ok")
+    # A restart loads the current file, which can have removed this command.
+    rig.scheduler = rig.make(rig.log)
     rig.scheduler.set_runs({"other": (sys.executable, "-c", "pass")})
     rig.advance()
     reason = dropped(rig, queued.queue_id).reason

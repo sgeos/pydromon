@@ -1072,6 +1072,24 @@ class DisclosureChecked:
 
 
 @dataclass(frozen=True, slots=True)
+class OperatorInputRecorded:
+    """A decoded action request on the authenticated operator socket.
+
+    This records attention, not successful execution or human biological identity.
+    Only fixed action names and a canonical time are retained.
+    """
+
+    action: str
+    at: str
+
+    def __post_init__(self) -> None:
+        if self.action not in ("send", "answer", "release"):
+            raise InvalidField("operator input action is not supported")
+        check_text("at", self.at)
+        parse_due(self.at)
+
+
+@dataclass(frozen=True, slots=True)
 class OperatorRegistered:
     operator_id: str
 
@@ -2347,6 +2365,23 @@ def run_scope(line_id: str, role_id: str | None) -> tuple[str, str]:
 
 
 @dataclass(frozen=True, slots=True)
+class RunRegistryReloaded:
+    """Operator audit of a validated run registry replacement."""
+
+    operator_id: str
+    previous_digest: str
+    config_digest: str
+    reloaded_at: str
+
+    def __post_init__(self) -> None:
+        check_id("operator_id", self.operator_id)
+        for value in (self.previous_digest, self.config_digest):
+            if DIGEST_PATTERN.fullmatch(value) is None:
+                raise InvalidField("registry digest must be SHA-256")
+        parse_due(self.reloaded_at)
+
+
+@dataclass(frozen=True, slots=True)
 class RunStarted:
     """The daemon started a project-declared command for a line under a supervisor,
     with the supervisor's process identifier and the start time the process table
@@ -2419,6 +2454,13 @@ class RunStarted:
     ``None`` for a commit run, for a run recorded before the field, or where the
     content could not be told. Where ``tree`` differs later and this does not, the
     run still covers the files, as after a commit of exactly the tree it ran."""
+    authorization: str | None = None
+    config_digest: str | None = None
+    execution_dir: str | None = None
+    main_commit: str | None = None
+    main_tree: str | None = None
+    interpreter: str | None = None
+    main_dir: str | None = None
 
     snapshot: str | None = None
     snapshot_digest: str | None = None
@@ -2441,6 +2483,23 @@ class RunStarted:
             if DIGEST_PATTERN.fullmatch(self.snapshot_digest or "") is None:
                 raise InvalidField("snapshot_digest must be a SHA-256 digest")
         check_id("run_id", self.run_id)
+        for name in ("authorization", "execution_dir", "interpreter", "main_dir"):
+            value = getattr(self, name)
+            if value is not None:
+                check_text(name, value, MAX_TASK_PATH_BYTES)
+        for name in ("execution_dir", "interpreter", "main_dir"):
+            value = getattr(self, name)
+            if value is not None and not value.startswith("/"):
+                raise InvalidField(f"{name} must be absolute")
+        for name in ("config_digest", "main_tree"):
+            value = getattr(self, name)
+            if value is not None and DIGEST_PATTERN.fullmatch(value) is None:
+                raise InvalidField(f"{name} must be a SHA-256 digest")
+        if (
+            self.main_commit is not None
+            and COMMIT_PATTERN.fullmatch(self.main_commit) is None
+        ):
+            raise InvalidField("main_commit must be a full hexadecimal commit")
         if self.tree is not None and DIGEST_PATTERN.fullmatch(self.tree) is None:
             raise InvalidField("tree must be null or a SHA-256 digest in hex")
         if self.tree is not None and self.commit is not None:
@@ -2864,6 +2923,7 @@ type Event = (
     | LineHibernated
     | LineAwakened
     | OperatorRegistered
+    | OperatorInputRecorded
     | AgentRegistered
     | AgentRevoked
     | MessageSent
@@ -2907,6 +2967,7 @@ type Event = (
     | LeaseAcquired
     | LeaseCapped
     | LeaseReleased
+    | RunRegistryReloaded
     | RunStarted
     | RunEnded
     | RunCleared
@@ -3427,11 +3488,47 @@ class State:
     """The operator's override of the machine status, while one is recorded and not
     ended. It may be past its expiry, which the reader judges by the clock. At most one,
     so the state is bounded. **Round 18, item 1.**"""
+    last_operator_input: str | None = None
+    """Latest recorded operator input time, never inferred from message text."""
 
     def holder_of(self, role_id: str) -> RoleHolder:
         """What decides ``role_id``'s terms and seats now."""
         held = self.role_holders.get(role_id)
         return RoleHolder.FILE if held is None else held.holder
+
+    def accepts_budget(self, budget: BudgetStated) -> bool:
+        """Keep window observations ordered by observation time and reset generation.
+
+        A delayed snapshot cannot recover an active low window. Unwindowed
+        statements remain explicit overrides, subject to observation ordering.
+        """
+        stated = parse_due(budget.stated_at)
+        windows = self.budget_windows.get(budget.provider, {})
+        previous = (
+            windows.get(budget.window)
+            if budget.window is not None
+            else self.budgets.get(budget.provider)
+        )
+        if budget.window is None:
+            return all(
+                parse_due(item.stated_at) <= stated
+                for item in (*windows.values(), *((previous,) if previous else ()))
+            )
+        if budget.resets_at is not None and parse_due(budget.resets_at) <= stated:
+            return False
+        if previous is None:
+            # A provider-wide statement also orders later window observations.
+            previous = self.budgets.get(budget.provider) if not windows else None
+        if previous is None:
+            return True
+        if parse_due(previous.stated_at) > stated:
+            return False
+        if previous.window == budget.window and previous.resets_at is not None:
+            if budget.resets_at is None:
+                return False
+            if parse_due(budget.resets_at) < parse_due(previous.resets_at):
+                return False
+        return True
 
     def effective_budget(self, provider: str, now: datetime) -> BudgetStated | None:
         """The provider's latest unwindowed statement, or its lowest remaining
@@ -3518,6 +3615,7 @@ class State:
             dict(self.queue_ends),
             dict(self.queue_retargets),
             self.run_admission,
+            self.last_operator_input,
         )
 
     def line_mail(self, line_id: str) -> LineMail:
@@ -3589,6 +3687,8 @@ class State:
             case OperatorRegistered():
                 if event.operator_id in self.operators:
                     raise EventRejected(f"operator {event.operator_id} exists")
+            case OperatorInputRecorded():
+                pass
             case AgentRegistered():
                 pass
             case AgentRevoked():
@@ -3750,6 +3850,9 @@ class State:
                     raise EventRejected(
                         f"line {event.line_id} holds no lease {event.name}"
                     )
+            case RunRegistryReloaded():
+                if event.operator_id not in self.operators:
+                    raise EventRejected(f"no operator {event.operator_id}")
             case RunStarted():
                 self._check_run_started(event)
             case RunEnded():
@@ -3920,6 +4023,10 @@ class State:
                 self.project_overrides = event.overrides
             case OperatorRegistered():
                 self.operators.add(event.operator_id)
+            case OperatorInputRecorded():
+                self.last_operator_input = max(
+                    self.last_operator_input or event.at, event.at
+                )
             case AgentRegistered():
                 self.agents[event.agent_id] = Agent(event.access, event.token_sha256)
             case AgentRevoked():
@@ -3976,6 +4083,17 @@ class State:
                 self._put_message(event.message_id, replace(message, read=True))
             case MessageAcknowledged():
                 message = self.messages[event.message_id]
+                if message.sender == HARNESS:
+                    for provider, role_id in tuple(self.budget_handoffs):
+                        if (
+                            message.body.startswith(
+                                "Dromon asks you to prepare a handoff of role "
+                                f"{role_id} to "
+                            )
+                            and f"since its provider {provider}'s stated budget is "
+                            in message.body
+                        ):
+                            self.budget_handoffs.discard((provider, role_id))
                 self._put_message(
                     event.message_id,
                     replace(message, acknowledged=True, closed_reason=event.reason),
@@ -4205,6 +4323,8 @@ class State:
                 self.briefs[event.line_id] = event
                 self.mail_since_brief.pop(event.line_id, None)
             case BudgetStated():
+                if not self.accepts_budget(event):
+                    return
                 if event.window is None:
                     self.budget_windows.pop(event.provider, None)
                     self.budgets[event.provider] = event
@@ -4243,6 +4363,8 @@ class State:
                 )
             case LeaseReleased():
                 del self.leases[event.name]
+            case RunRegistryReloaded():
+                pass
             case RunStarted():
                 self.runs[event.run_id] = Run(event)
                 self.latest_runs[run_scope(event.line_id, event.role_id)] = event.run_id

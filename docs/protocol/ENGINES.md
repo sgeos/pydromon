@@ -737,3 +737,8 @@ minimum version and verbatim prompt warnings remain. Probe failures remain
 advisory and actual startup handshake failures still refuse the line.
 This depends on the private SDK transport method and its version constants
 and must be checked on an SDK upgrade.
+
+Fact. Claude Code `session_title_changed` system messages acknowledge a session
+name. Dromon treats them as handled notifications without logging an unhandled
+subtype notice. They do not rename the configured line or alter session identity.
+The title payload is not copied into diagnostics or persisted as trusted state.

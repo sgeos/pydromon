@@ -1767,3 +1767,99 @@ another process with daemon authority from interfering. Commands and other
 processes with that authority must therefore be trusted to preserve inputs
 during execution. Lost runs retain the same uncertainty and are not proof that
 a surviving descendant has finished writing.
+## Command access and registry reload
+
+**Round 21. Fact.** Visibility of a declared command does not authorize a start.
+A command with no policy retains the existing ownership and working directory
+access checks. A command with a policy also requires either its line identifier
+or its current role identifier in the corresponding allow list. An empty policy
+denies every line. Role permission never grants a reading seat writing access or
+lets a seat start a role run while another seat owns the role.
+
+Default deny applies only to commands that name a policy. Omitting a policy
+keeps access open to every line that meets the existing checks. Name a policy
+for any command that matters.
+
+```toml
+[runs.commands]
+proof = ["./scripts/proof.sh"]
+[runs.policies.proof]
+lines = ["standalone"]
+roles = ["ops", "review"]
+```
+
+Each list has at most 128 identifiers. Unknown commands and unknown policy keys
+are refused. The lists are alternatives. The start records the matching line
+rule, or the matching role rule, or `legacy-unrestricted`, in
+`run_started.authorization`. The line rule takes precedence when both match.
+Authorization is checked before parameter matching, before queueing and again
+before recording the start. A denied start launches no command and records no
+start. A queued start is checked again when it begins.
+Immediately before recording the start, the scheduler rechecks policy permission,
+role ownership, working directory access and the prepared working directory and
+role identity. These checks and the event append form one uninterrupted critical
+section on the daemon event loop. A refusal abandons the prepared supervisor
+before releasing its command. Commit commands still permit reading access.
+
+The operator uses `dromon reload --runs-only --operator NAME` to reread the project
+file and replace only the run registry. The normal full reload also audits its
+run registry replacement. Parsing validates the file before installation. A
+malformed unrelated table therefore still prevents a runs-only reload, but valid
+changes outside runs remain unapplied. The audit event `run_registry_reloaded`
+names the operator, time and previous and installed registry digests. The
+operator identity is the local client's claim, under the existing client socket
+trust boundary. No line tool exposes this operation.
+
+Changing or deleting a command is refused while its run is open, lost without
+clearance or queued. Changing its parameters or policy counts as changing it.
+Changing global commit refs, the slot lease or queue age affects every command.
+Any registry change during a supervisor start is conservatively refused. This
+prevents an awaiting start from recording a different registry than the one that
+validated its arguments. An unchanged registry can reload during a run.
+Validation, audit append and installation contain no suspension point. A failed
+validation leaves the registry and audit log unchanged. The registry itself stays
+in the operator file. Replay preserves its audit history, while restart loads the
+current file rather than reconstructing a registry from audit digests.
+
+**Inference.** Leases, machine status paths, disclosure settings, line limits and
+wake policies can use the same validate then install pattern. Several already
+participate in full project reload. This change adds no separate reload for them.
+Engine factories, sandbox construction and external services retain their current
+restart requirements.
+
+## Additional receipt provenance
+
+**Round 21. Fact.** New starts record `execution_dir`, the resolved checkout in
+which the command runs, and `main_dir`, the project root. They separately record
+`main_commit` and `main_tree` for that root. The existing `workdir_commit`, `tree`
+and `content` continue to describe the role or line working directory. A commit
+run records its private execution checkout and selected commit as before.
+Unreadable main commit or tree evidence is null rather than a claim of a clean
+checkout. Old events without these fields retain null values.
+
+`config_digest` is SHA-256 over canonical JSON of the complete run registry.
+It covers command arguments, commit commands and refs, parameter definitions,
+policies, slot and queue age. It is not a digest of the whole project file.
+`interpreter` identifies the supervisor's Python executable. A declared command
+can select another interpreter or start other programs. This field cannot attest
+their interpreter versions. The command arguments remain in the event for that
+purpose. Status views and the completion note include this provenance.
+
+**Residual.** These fields are observations before command release, not a locked
+snapshot of mutable checkouts. Edits concurrent with hashing or execution can
+change what a command reads. Ignored files and the existing tree digest coverage
+limits remain outside the main checkout evidence. Working tree runs use the
+private gate snapshot described above. Their execution directory names that
+snapshot while main checkout evidence still names the source checkout. Registry
+authorization and configuration evidence are retained alongside snapshot and
+integrity evidence. Commit commands retain their exact commit checkouts. No live
+engine was needed to establish these run boundaries.
+
+**Residual.** Main checkout evidence is sampled before command execution. A writer
+can change it during or after sampling, and ignored files are outside the tree
+digest. The interpreter field identifies the supervisor Python executable. A
+command can invoke another interpreter or execute non-Python programs, whose
+identity this receipt does not attest. The configuration digest covers the run
+registry rather than all daemon settings. Startup loads the current file even
+when the log holds an old run. The registry change refusal applies to reloads in
+the running daemon, rather than to operator edits while it is stopped.
