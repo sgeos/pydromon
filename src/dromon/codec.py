@@ -318,6 +318,9 @@ KIND_FIELDS: Final[dict[str, tuple[str, ...]]] = {
         "main_tree",
         "interpreter",
         "main_dir",
+        "snapshot",
+        "snapshot_digest",
+        "environment_names",
     ),
     "run_ended": (
         "run_id",
@@ -329,6 +332,7 @@ KIND_FIELDS: Final[dict[str, tuple[str, ...]]] = {
         "ended_at",
         "output_tail",
         "coverage",
+        "snapshot_integrity",
     ),
     "run_cleared": ("run_id", "cause", "operator_id", "cleared_at"),
     "commit_run_refused": (
@@ -494,8 +498,11 @@ OMITTED_WHEN_NULL: Final[dict[str, tuple[str, ...]]] = {
         "main_tree",
         "interpreter",
         "main_dir",
+        "snapshot",
+        "snapshot_digest",
+        "environment_names",
     ),
-    "run_ended": ("output_tail", "coverage"),
+    "run_ended": ("output_tail", "coverage", "snapshot_integrity"),
     "run_queued": ("content",),
     "line_configured": ("sealed",),
     "disclosure_checked": ("checked_bytes",),
@@ -930,10 +937,13 @@ def _to_wire(event: Event) -> tuple[str, dict[str, object]]:
                 "authorization": event.authorization,
                 "config_digest": event.config_digest,
                 "execution_dir": event.execution_dir,
-                "main_dir": event.main_dir,
                 "main_commit": event.main_commit,
                 "main_tree": event.main_tree,
                 "interpreter": event.interpreter,
+                "main_dir": event.main_dir,
+                "snapshot": event.snapshot,
+                "snapshot_digest": event.snapshot_digest,
+                "environment_names": event.environment_names,
             }
         case RunEnded():
             return "run_ended", {
@@ -945,6 +955,7 @@ def _to_wire(event: Event) -> tuple[str, dict[str, object]]:
                 "note": event.note,
                 "ended_at": event.ended_at,
                 "output_tail": event.output_tail,
+                "snapshot_integrity": event.snapshot_integrity,
                 "coverage": (
                     None
                     if event.coverage is None
@@ -1381,6 +1392,9 @@ def _from_wire(kind: str, data: dict[str, object]) -> Event:
                 _optional_str(data, "main_tree"),
                 _optional_str(data, "interpreter"),
                 _optional_str(data, "main_dir"),
+                _optional_str(data, "snapshot"),
+                _optional_str(data, "snapshot_digest"),
+                _optional_str(data, "environment_names"),
             )
         case "run_ended":
             return RunEnded(
@@ -1393,6 +1407,7 @@ def _from_wire(kind: str, data: dict[str, object]) -> Event:
                 _str(data, "ended_at"),
                 _optional_str(data, "output_tail"),
                 _coverage(data),
+                _optional_str(data, "snapshot_integrity"),
             )
         case "run_cleared":
             return RunCleared(

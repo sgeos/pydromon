@@ -1671,6 +1671,102 @@ or a repository setting that points outside the checkout cannot hide new files.
 Committing a previously untracked file with identical bytes and mode preserves the
 content. Ignored files and edits concurrent with hashing remain outside this guarantee.
 
+
+### Queued source identity
+
+The line tool `run_status` and the client `dromon run status` show the state
+`queued`, the recorded working directory commit and the recorded content digest
+for each waiting entry. A commit command also shows its explicit target commit.
+The structured client answer uses `workdir_commit` and `content` with null when
+unknown. The text renders those values as `unknown`. These are identities recorded
+when the entry was queued or last retargeted. They do not certify an immutable
+snapshot or identify files as they change during execution.
+
+This projection adds no events and survives replay through the existing queue
+records. The queue size and wait reason bounds still apply. The response reserve
+test includes the additional fields at their maximum lengths. Completed and dropped entries leave the active projection. The last four dequeued
+entries remain in `queue_history`, with their outcome, reason, source identity and
+resulting run identifier. The most recent retarget records the previous commit.
+These bounded projections replay from the log and survive restart. Earlier history
+remains in the event log. The list deliberately bounds retention rather than
+loading the whole log on every status call.
+
+
+### Working tree gate snapshots
+
+A supervised working tree run captures tracked files and nonignored untracked
+regular files into a private directory before releasing its supervisor. A queued
+run captures when it starts, rather than when it enters the queue. The source
+worktree and index are not changed. Later source edits and commits do not change
+these copied inputs. Ignored untracked environments and caches are not copied. Tracked files remain
+inputs even when ignore rules match them. Any listed input under a directory named
+`secret`, including a tracked or nested path, refuses the run before copying.
+Ignored untracked secret paths are absent from the listing and are never copied. The gate
+creates its own environment through its declared command.
+
+The receipt records `snapshot` and `snapshot_digest`. The digest is SHA-256 over a
+versioned manifest of sorted path bytes, executable mode, file size and copied
+file bytes. Each integer has a fixed width and names are length prefixed. The
+line and client receipts display it. Old receipts without these fields retain
+their prior meaning. The content comparison uses the copied tree rather than
+source bytes read before capture. Snapshot directories follow the existing
+private checkout cleanup lifecycle, including loss and cancellation.
+
+Capture permits at most 100000 files and 256 mebibytes of file bytes, with a shared
+30 second deadline for listing and copying. Listings also have the existing
+128 mebibyte byte bound. Private repository metadata preparation uses the existing
+bounded Git subprocess runner, with at most four calls of 60 seconds plus bounded
+reaping. The metadata clone uses shared immutable Git objects and does not check
+out a second copy of the input files. Object storage and refs remain repository
+metadata rather than part of the input digest. A source object store removed or
+pruned during execution can therefore break Git operations in the private tree.
+
+Symbolic links and special files are refused, including links in parent paths.
+Missing tracked files stay absent. A file whose size or modification metadata
+changes while read is refused. Capture is a finite interval rather than an atomic
+filesystem transaction across files. Concurrent writers can produce a combination
+of individually stable file versions. The digest identifies that exact combination.
+A caller requiring one instant across files must quiesce writers before starting.
+The copy is isolated from source edits, rather than a confinement of the gate
+process. Gate commands run with daemon authority and can modify their own inputs
+or read external paths. Such external inputs are outside this digest.
+
+A local capture of this repository on 2026-12-01 copied 536 files and 10520769 bytes
+in 0.449 seconds. This observation excludes metadata preparation and depends on
+machine load and the tree contents. It is not a performance guarantee.
+
+
+Snapshot gates receive a fixed environment containing only `PATH`, `HOME`,
+`TMPDIR`, `LC_ALL`, `UV_PYTHON` and `UV_PYTHON_DOWNLOADS`. The home and temporary
+directory are private to the run. The interpreter is selected by the daemon and
+Python downloads are disabled. The search path uses fixed system installation
+directories. No caller environment variable is inherited. In particular,
+`PYTEST_ADDOPTS`, `PYTHONPATH`, Python startup settings and uv configuration
+variables supplied through the environment cannot redirect the run. The receipt
+records the sorted comma separated `environment_names`, never their values.
+The chosen interpreter, its installed site customizations, executables on that
+fixed search path and system tool configuration remain trusted external inputs.
+This environment is not a filesystem sandbox.
+
+After the supervisor ends, the daemon computes the snapshot manifest again on
+its worker before cleanup and records the result in the end receipt note.
+`unchanged` means the final listed inputs match the starting digest. `changed`
+means they differ. `unverifiable` means the bounded check was refused or could
+not read the copy. A command exit with either latter result is a failed gate regardless of its
+exit code. The structured `snapshot_integrity` field records the outcome. A
+snapshot gate passes only with an unchanged result and process exit zero. An
+older snapshot receipt without integrity verification also fails closed. The
+raw command exit code is preserved. Structured receipts expose `failed` and
+`covers_snapshot` so callers do not have to infer integrity from prose or exit
+code. Failed integrity cannot correct an earlier
+failed gate, and both receipt interfaces deny coverage of the starting digest. The check uses the same byte, file
+and time bounds and a temporary copy that is removed afterwards. Ignored build
+outputs do not enter the manifest. Nonignored additions do enter it. The check
+cannot detect a temporary edit restored before verification, nor prevent
+another process with daemon authority from interfering. Commands and other
+processes with that authority must therefore be trusted to preserve inputs
+during execution. Lost runs retain the same uncertainty and are not proof that
+a surviving descendant has finished writing.
 ## Command access and registry reload
 
 **Round 21. Fact.** Visibility of a declared command does not authorize a start.
@@ -1752,8 +1848,12 @@ purpose. Status views and the completion note include this provenance.
 **Residual.** These fields are observations before command release, not a locked
 snapshot of mutable checkouts. Edits concurrent with hashing or execution can
 change what a command reads. Ignored files and the existing tree digest coverage
-limits remain outside the evidence. A proof requiring an immutable tree should
-use a commit command. No live engine was needed to establish these run boundaries.
+limits remain outside the main checkout evidence. Working tree runs use the
+private gate snapshot described above. Their execution directory names that
+snapshot while main checkout evidence still names the source checkout. Registry
+authorization and configuration evidence are retained alongside snapshot and
+integrity evidence. Commit commands retain their exact commit checkouts. No live
+engine was needed to establish these run boundaries.
 
 **Residual.** Main checkout evidence is sampled before command execution. A writer
 can change it during or after sampling, and ignored files are outside the tree

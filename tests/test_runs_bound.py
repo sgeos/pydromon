@@ -32,6 +32,9 @@ from dromon.model import (
     Run,
     RunAdmitted,
     RunEnded,
+    RunDequeued,
+    RunRetargeted,
+    QueueEnd,
     RunStarted,
     RunStatus,
     format_due,
@@ -498,6 +501,9 @@ def test_the_reserve_covers_the_worst_of_everything_but_the_runs() -> None:
                 "line_id": "l" * 64,
                 "command": "c" * 64,
                 "commit": "a" * 40,
+                "workdir_commit": "a" * 40,
+                "content": "f" * 64,
+                "state": "queued",
                 "queued_at": AT,
                 "position": MAX_QUEUED_RUNS,
                 "of": MAX_QUEUED_RUNS,
@@ -510,7 +516,11 @@ def test_the_reserve_covers_the_worst_of_everything_but_the_runs() -> None:
         ).encode()
     )
     counts = len(json.dumps({"total": 10**9, "left_out": 10**9}))
-    worst = envelope + admission + MAX_QUEUED_RUNS * (one_queued + 1) + counts
+    # Four retained lifecycle records include a bounded reason and two commits.
+    history = 4 * (one_queued + 512 + 400)
+    worst = (
+        envelope + admission + MAX_QUEUED_RUNS * (one_queued + 128) + counts + history
+    )
     assert worst * 3 < RUNS_RESERVE_BYTES * 2, (worst, RUNS_RESERVE_BYTES)
     assert RUNS_BUDGET_BYTES + RUNS_RESERVE_BYTES == MAX_LINE_BYTES
 
@@ -570,6 +580,9 @@ def test_a_queued_run_is_in_the_answer_with_its_place_and_what_holds_it(
     assert [entry["queue_id"] for entry in waiting] == [queued.queue_id]
     (entry,) = waiting
     assert entry["line_id"] == "alpha" and entry["command"] == "gate"
+    assert entry["state"] == "queued"
+    assert entry["workdir_commit"] == queued.workdir_commit
+    assert entry["content"] == queued.content
     assert (entry["position"], entry["of"]) == (1, 1)
     assert isinstance(entry["waits"], str) and "machine status" in entry["waits"]
     assert len(entry["waits"].encode()) <= MAX_QUEUED_WAIT_BYTES
@@ -950,3 +963,74 @@ def test_a_line_view_holds_its_open_questions_within_what_the_messages_leave(
         assert 0 < len(shown) < 50
         assert response.result["open_questions_left_out"] == 50 - len(shown)
         assert VIEW_QUESTIONS_BUDGET_BYTES + 40_000 + 8 * 1024 == MAX_LINE_BYTES
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_queue_source_identity_is_visible_in_both_interfaces(
+    rig: Rig, known: bool
+) -> None:
+    rig.set_level("elevated")
+    queued = rig.queue("alpha")
+    queued = replace(
+        queued,
+        workdir_commit="a" * 40 if known else None,
+        content="f" * 64 if known else None,
+    )
+    rig.log.append(
+        RunDequeued(queued.queue_id, QueueEnd.DROPPED, None, "test replacement", AT)
+    )
+    queued = replace(queued, queue_id="q-identity")
+    rig.log.append(queued)
+    page = rig.scheduler.runs_page(None, RUNS_LIMIT_DEFAULT, RUNS_BUDGET_BYTES)
+    entries = cast(list[dict[str, object]], page["queued"])
+    entry = entries[0]
+    assert entry["state"] == "queued"
+    assert entry["workdir_commit"] == queued.workdir_commit
+    assert entry["content"] == queued.content
+    for text in (
+        rig.scheduler.run_status("alpha"),
+        cli._queued_row(entry),  # pyright: ignore[reportPrivateUsage]
+    ):
+        assert f"worktree commit {queued.workdir_commit or 'unknown'}" in text
+        assert f"content digest {queued.content or 'unknown'}" in text
+
+
+def test_queue_history_keeps_four_drops_and_replays(rig: Rig) -> None:
+    identities: list[str] = []
+    for number in range(7):
+        queued = rig.queue("alpha")
+        identities.append(queued.queue_id)
+        rig.log.append(
+            RunDequeued(queued.queue_id, QueueEnd.DROPPED, None, f"drop {number}", AT)
+        )
+    page = rig.scheduler.runs_page(None, RUNS_LIMIT_DEFAULT, RUNS_BUDGET_BYTES)
+    history = cast(list[dict[str, object]], page["queue_history"])
+    assert [entry["queue_id"] for entry in history] == identities[-4:]
+    assert [entry["reason"] for entry in history] == [f"drop {n}" for n in range(3, 7)]
+    assert all(entry["state"] == "dropped" for entry in history)
+    with EventLog(rig.log.path) as replayed:
+        assert list(replayed.state.queue_history) == identities[-4:]
+        assert len(replayed.state.queue_ends) == 4
+    assert identities[-1] in rig.scheduler.run_status("alpha")
+
+
+def test_queue_history_preserves_retarget_and_drop(rig: Rig) -> None:
+    from dataclasses import replace
+
+    queued = rig.queue("alpha")
+    rig.log.append(RunDequeued(queued.queue_id, QueueEnd.DROPPED, None, "replace", AT))
+    queued = replace(
+        queued, queue_id="q-retarget-history", workdir_commit="a" * 40, content="f" * 64
+    )
+    rig.log.append(queued)
+    rig.log.append(RunRetargeted(queued.queue_id, "a" * 40, "b" * 40, "f" * 64, AT))
+    rig.log.append(
+        RunDequeued(queued.queue_id, QueueEnd.DROPPED, None, "source moved", AT)
+    )
+    page = rig.scheduler.runs_page(None, RUNS_LIMIT_DEFAULT, RUNS_BUDGET_BYTES)
+    history = cast(list[dict[str, object]], page["queue_history"])
+    found = history[-1]
+    assert found["retargeted_from"] == "a" * 40
+    assert found["retargeted_to"] == "b" * 40
+    assert found["workdir_commit"] == "b" * 40
+    assert found["reason"] == "source moved"

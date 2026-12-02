@@ -1,0 +1,1 @@
+RunStarted records private input snapshot identity. State retains four completed queue entries and latest retargets for active or retained entries.

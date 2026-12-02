@@ -767,3 +767,21 @@ def _run_git_status(worktree: Path) -> str:
             f"git status failed with exit code {done.returncode}", ReadFailure.FAILED
         )
     return done.stdout
+
+
+def snapshot_paths(worktree: Path, limit: int, seconds: float) -> set[str]:
+    """List gate inputs without refreshing the index or following user ignores.
+
+    The caller supplies one shared deadline budget for both bounded listings.
+    """
+    deadline = time.monotonic() + seconds
+    tracked = _git_records(
+        worktree, ("ls-files", "--cached", "-z"), limit, _remaining(deadline)
+    )
+    others = _git_records(
+        worktree,
+        ("ls-files", "--others", "--exclude-standard", "-z"),
+        limit - len(tracked),
+        _remaining(deadline),
+    )
+    return set(tracked) | set(others)

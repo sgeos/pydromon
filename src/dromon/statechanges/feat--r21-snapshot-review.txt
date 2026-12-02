@@ -1,0 +1,1 @@
+Record the fixed snapshot gate environment names in run_started receipts.

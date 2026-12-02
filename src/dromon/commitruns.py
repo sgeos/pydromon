@@ -495,6 +495,8 @@ def make_checkout(
     repository: Path,
     commit: str,
     environment: Mapping[str, str],
+    *,
+    populate: bool = True,
 ) -> Checkout:
     """A detached checkout of ``commit`` at ``base/run_id/tree``, made with a clone
     that writes nothing into ``repository``, and an empty home at
@@ -527,8 +529,15 @@ def make_checkout(
         ]
         _step(clone, run_dir, environment, commit)
         _no_filters(found.tree)
+        if not populate:
+            _step(["read-tree", commit], found.tree, environment, commit)
         _step(
-            ["checkout", "--quiet", "--detach", commit], found.tree, environment, commit
+            ["checkout", "--quiet", "--detach", commit]
+            if populate
+            else ["update-ref", "--no-deref", "HEAD", commit],
+            found.tree,
+            environment,
+            commit,
         )
         head = _git(["rev-parse", "HEAD"], found.tree, environment)
         if head.returncode != 0 or head.stdout.decode().strip() != commit:

@@ -2462,7 +2462,26 @@ class RunStarted:
     interpreter: str | None = None
     main_dir: str | None = None
 
+    snapshot: str | None = None
+    snapshot_digest: str | None = None
+    environment_names: str | None = None
+
     def __post_init__(self) -> None:
+        if self.environment_names is not None:
+            check_text("environment_names", self.environment_names, 512)
+            names = self.environment_names.split(",")
+            if names != sorted(set(names)) or any(
+                re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", name) is None for name in names
+            ):
+                raise InvalidField("environment_names must be sorted variable names")
+        if (self.snapshot is None) != (self.snapshot_digest is None):
+            raise InvalidField("snapshot path and digest must be given together")
+        if self.snapshot is not None:
+            check_text("snapshot", self.snapshot, MAX_TASK_PATH_BYTES)
+            if not self.snapshot.startswith("/") or self.commit is not None:
+                raise InvalidField("snapshot must be an absolute working tree run path")
+            if DIGEST_PATTERN.fullmatch(self.snapshot_digest or "") is None:
+                raise InvalidField("snapshot_digest must be a SHA-256 digest")
         check_id("run_id", self.run_id)
         for name in ("authorization", "execution_dir", "interpreter", "main_dir"):
             value = getattr(self, name)
@@ -2566,7 +2585,16 @@ class RunEnded:
     holds no final line or could not be read, and for a lost run, which has no
     result."""
 
+    snapshot_integrity: str | None = None
+
     def __post_init__(self) -> None:
+        if self.snapshot_integrity not in (
+            None,
+            "unchanged",
+            "changed",
+            "unverifiable",
+        ):
+            raise InvalidField("snapshot_integrity must name a verification outcome")
         check_id("run_id", self.run_id)
         if self.coverage is not None:
             seen: set[str] = set()
@@ -3449,6 +3477,11 @@ class State:
     """Each line's whole cost and turns, from ``line_cost_recorded``, which no
     release resets. Bounded by the lines ever created. **Round 15, item 1.**"""
     queued_runs: dict[str, RunQueued] = field(default_factory=dict[str, RunQueued])
+    queue_history: dict[str, RunQueued] = field(default_factory=dict[str, RunQueued])
+    queue_ends: dict[str, RunDequeued] = field(default_factory=dict[str, RunDequeued])
+    queue_retargets: dict[str, RunRetargeted] = field(
+        default_factory=dict[str, RunRetargeted]
+    )
     """The runs that wait to start, by queue identifier, oldest first, which is the
     order they start in. Bounded by ``MAX_QUEUED_RUNS``. **Round 17, item 1.**"""
     run_admission: RunAdmitted | None = None
@@ -3578,6 +3611,9 @@ class State:
             dict(self.commit_refusals),
             dict(self.line_costs),
             dict(self.queued_runs),
+            dict(self.queue_history),
+            dict(self.queue_ends),
+            dict(self.queue_retargets),
             self.run_admission,
             self.last_operator_input,
         )
@@ -4344,8 +4380,17 @@ class State:
             case RunQueued():
                 self.queued_runs[event.queue_id] = event
             case RunDequeued():
-                del self.queued_runs[event.queue_id]
+                self.queue_history[event.queue_id] = self.queued_runs.pop(
+                    event.queue_id
+                )
+                self.queue_ends[event.queue_id] = event
+                if len(self.queue_history) > 4:
+                    oldest = next(iter(self.queue_history))
+                    del self.queue_history[oldest]
+                    del self.queue_ends[oldest]
+                    self.queue_retargets.pop(oldest, None)
             case RunRetargeted():
+                self.queue_retargets[event.queue_id] = event
                 queued = self.queued_runs[event.queue_id]
                 self.queued_runs[event.queue_id] = replace(
                     queued, workdir_commit=event.to_commit

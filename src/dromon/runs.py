@@ -496,15 +496,21 @@ def failure_tail(tail: bytes) -> str | None:
 
 
 def failed(run: Run) -> bool:
-    """Whether ``run`` ended other than by exiting with code 0."""
+    """An ended snapshot gate passes only with verified unchanged inputs."""
     ended = run.ended
     if ended is None:
         return False
-    return ended.status is not RunStatus.EXITED or ended.exit_code != 0
+    return (
+        ended.status is not RunStatus.EXITED
+        or ended.exit_code != 0
+        or (
+            run.started.snapshot is not None and ended.snapshot_integrity != "unchanged"
+        )
+    )
 
 
 def corrections(scope: Sequence[Run]) -> dict[str, tuple[str, ...]]:
-    """Each run of ``scope``, oldest first, that exited with code 0 after failed
+    """Each run of ``scope``, oldest first, that passed verification after failed
     runs of the same command, mapped to those runs, the oldest first. **Round 14,
     item 2.** A failed run is corrected by the next run of its command that passed,
     so a receipt that failed is linked to the one that corrected it, and both stay

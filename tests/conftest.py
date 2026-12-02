@@ -355,6 +355,9 @@ SCENARIO: tuple[Event, ...] = (
         dirty_paths=3,
         admitted_by="ana",
         content="d" * 64,
+        snapshot="/private/gate-input",
+        snapshot_digest="f" * 64,
+        environment_names="HOME,PATH",
         authorization="runs.policies.gate:role:core",
         config_digest="e" * 64,
         execution_dir="/work/tmp/worktrees/core",
@@ -372,6 +375,7 @@ SCENARIO: tuple[Event, ...] = (
         "",
         AT,
         coverage=(("passed", 7314), ("skipped", 2), ("deselected", 10)),
+        snapshot_integrity="unchanged",
     ),
     RunStarted(
         "r-2",
@@ -988,3 +992,22 @@ def _no_task_note_quiet(
     node = cast(pytest.Item, request.node)  # pyright: ignore[reportUnknownMemberType]
     if node.get_closest_marker("task_note_quiet") is None:
         monkeypatch.setattr(scheduler_module, "TASK_NOTE_QUIET_SECONDS", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _gate_snapshot_for_unit_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unit scheduler rigs have no checkout storage or repository.
+
+    Snapshot capture and execution integration are tested with the real preparer
+    explicitly restored by their tests.
+    """
+    from dromon import gatesnapshot
+    from dromon.scheduler import Scheduler
+
+    async def prepared(
+        self: Scheduler, run_id: str, source: Path, head: str | None
+    ) -> tuple[Path, gatesnapshot.Snapshot]:
+        del self, run_id, head
+        return source, gatesnapshot.Snapshot("f" * 64, 0, 0, 0.0)
+
+    monkeypatch.setattr(Scheduler, "_make_snapshot", prepared)

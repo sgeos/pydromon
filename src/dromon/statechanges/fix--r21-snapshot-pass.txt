@@ -1,0 +1,1 @@
+Record snapshot integrity on run end and require unchanged inputs for a passing gate.
