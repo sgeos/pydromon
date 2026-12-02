@@ -17,6 +17,7 @@ managed operator connection or source-provided path is supported.
 | `destination` | An operator identifier with a configured relay route in this governor project |
 | `quiet_start_utc`, `quiet_end_utc` | Both absent or distinct `HH:MM` endpoints |
 | `projects` | One through 16 project tables with unique identifiers and source paths |
+| `heartbeat_seconds` | Default 3600, strictly longer than every collection interval |
 
 | Project field | Contract |
 |---|---|
@@ -60,8 +61,10 @@ processed. A relay record exceeding 16384 bytes is skipped in bounded chunks and
 records a permanent gap. A partial ordinary append waits for a later pass. The
 next pass continues at the consumed byte offset. Collection intervals use the
 process monotonic clock. Quiet hours use a half-open UTC interval and can cross
-midnight. Collection and digest delivery continue through quiet hours. No model
-wake or work admission exists to suppress in phase 1.
+midnight. Collection continues during quiet hours, but new digest and heartbeat
+submissions are deferred until the interval ends. Mail accepted before quiet hours
+can still be retried by the ordinary durable relayer. No model wake or work
+admission exists in phase 1.
 
 **Fact.** Relay records use the exact version 1 schema in [RELAY.md](RELAY.md).
 Unsupported schemas, duplicate JSON fields, invalid UTF-8, excessive nesting and
@@ -87,7 +90,10 @@ Missing intervals, malformed records, bounded backlogs and retention cannot be
 used to infer absence of questions or failures. Gaps remain visible for the process
 lifetime. No rotated filename is guessed or opened. An in-place rewrite outside
 the anchor cannot be detected reliably. This is a residual of observing ordinary
-append files without a managed sequence protocol.
+append files without a managed sequence protocol. Records split only at newline.
+Raw carriage returns do not end a record. Two consecutive passes that leave
+complete newline data without advancing the cursor report `cursor_stalled`,
+separately from the default history gap. Ordinary partial appends do not qualify.
 
 **Fact.** The optional status export follows
 [GOVERNOR_STATUS.md](GOVERNOR_STATUS.md). Identity, version, integer revision,
@@ -96,7 +102,12 @@ future exports yield unknown attention. Revision, generation or human-input time
 regression also yields unknown and stays unknown for that process lifetime.
 A fresh export with an explicit absence of human input measures age from the
 operator-configured `enabled_at`. Missing export bytes never start that timer.
-Actual human-input time takes precedence when present. Drought begins when age is
+The export
+claims human-input time, which takes precedence when present. Every attention
+object carries `claimed = true`, including unknown results. A usable input claim
+has basis `export_claims_human_input`. An explicit absence claim has basis
+`export_claims_no_input_explicit_enablement`. These labels appear in both mail and
+the client. They do not independently authenticate the source claim. Drought begins when age is
 at least `drought_seconds` regardless of relay prose claiming work is running.
 File timestamps and notice arrival times never establish human attention.
 Work state, progress, stalled state and dispatch eligibility remain unknown or
@@ -105,12 +116,35 @@ unavailable because phase 1 files do not provide that evidence.
 ## Delivery and client reads
 
 **Fact.** The daemon builds canonical bounded JSON with stable project order and a
-content-derived `m-gov-` message identifier. The maximum digest is 48000 bytes.
+content-derived identity that excludes `collected_at`, `age_seconds` and the
+clock-derived quiet-hours flag. Four unchanged collections therefore submit only
+once. Meaningful classification changes, including drought and staleness, still
+submit a new digest. Delivery identifiers also incorporate the durable local log
+revision so that a return to an earlier state can be reported. The maximum digest
+is 48000 bytes. Client page cursors bind the full view, including its time fields.
 The digest is screened against the governor project's configured disclosure terms
 before durable normal harness mail is recorded for `destination`. Source relay
 writers remain responsible for disclosure screening before exporting their data.
 A storage or disclosure failure records no successful submission and is retryable.
 Status reports a fixed collection or delivery error without including source text.
+
+**Fact.** With unchanged content, a heartbeat smaller than 512 bytes replaces the
+full digest after `heartbeat_seconds` without a new submission. The interval is an
+integer from 60 through 2592000 and must exceed every collection interval. It
+carries project count and a time slot, without source excerpts or attention claims.
+Quiet hours suppress heartbeat submissions too. Content identity is recovered from
+ordinary local harness mail on restart. The heartbeat waiting timer restarts with
+the process and slot identifiers prevent repeats within the same slot. Sustained
+restarts can delay heartbeats. Liveness does not establish source freshness.
+
+**Fact.** Excerpts remain untrusted source text inside harness mail. A listed
+disclosure term in any retained excerpt can block the entire digest until that
+excerpt is displaced by newer notices. The operator checks the fixed delivery
+error with `governor status`, inspects the source locally and corrects the managed
+export or waits for newer notices to displace the excerpt. The operator must not
+bypass screening or copy the blocked text into a report. Heartbeats are liveness
+notices, not evidence that the latest digest passed screening. A blocked changed
+digest is retried and can also defer heartbeats.
 
 **Fact.** The existing operator relayer provides at least once delivery. Acceptance
 is distinct from human reading. The message stays pending when its relay fails.
@@ -139,7 +173,10 @@ is claimed. A client can still read the last completed view while that worker wa
 The normal event log retains delivered digests under its existing retention rules.
 The source bounds do not bound the ordinary daemon state loading or startup scan
 for undelivered governor mail. Steady-state delivery checks use bounded identifier
-lookups rather than copying that state on every collection tick.
+lookups rather than copying that state on every collection tick. A real foreign-owner
+file test requires ownership-changing privileges that the agent sandbox does not
+have. A simulated user identifier exercises the refusal branch, but does not
+verify operating-system ownership changes or another user account.
 
 ## Two-project operator setup
 
@@ -183,6 +220,7 @@ allowed_paths = [
 ]
 quiet_start_utc = "22:00"
 quiet_end_utc = "07:00"
+heartbeat_seconds = 3600
 [[governor.projects]]
 id = "alpha"
 relay_path = "/srv/alpha/.dromon/operator.jsonl"

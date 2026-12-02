@@ -248,7 +248,7 @@ def test_absence_uses_explicit_enablement_but_missing_export_is_unknown(
     )
     _, row = collect(config, NOW + timedelta(seconds=180))
     assert attention(row)["state"] == "drought"
-    assert attention(row)["basis"] == "explicit_enablement"
+    assert attention(row)["basis"] == "export_claims_no_input_explicit_enablement"
     project.status.unlink()
     _, row = collect(config, NOW + timedelta(seconds=180))
     assert attention(row)["state"] == "unknown"
@@ -546,7 +546,14 @@ def test_client_commands_use_only_own_socket_and_safe_json(
 
     def call(path: Path, operation: Operation, **kwargs: object) -> Response:
         calls.append(operation)
-        return Response("r", True, result={"untrusted": "\x1b[31m"})
+        return Response(
+            "r",
+            True,
+            result={
+                "untrusted": "\x1b[31m",
+                "attention": {"claimed": True, "basis": "export_claims_human_input"},
+            },
+        )
 
     monkeypatch.setattr(cli, "call", call)
     for action in ("status", "digest"):
@@ -563,7 +570,10 @@ def test_client_commands_use_only_own_socket_and_safe_json(
             == 0
         )
     assert calls == [Operation.GOVERNOR_STATUS, Operation.GOVERNOR_DIGEST]
-    assert "\x1b" not in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "\x1b" not in output
+    assert '"claimed": true' in output
+    assert "export_claims_human_input" in output
 
 
 def test_digest_pages_are_bounded_and_stale_cursors_refused() -> None:
@@ -606,6 +616,7 @@ def test_pending_delivery_coalesces_newer_views(
         daemon.publish_governor(NOW)
         key = daemon.governor_pending
         assert key is not None
+        write_notice(config, notice("m-new", body="new question"))
         daemon.governor_collector.collect(NOW + timedelta(seconds=60), 60)
         daemon.publish_governor(NOW + timedelta(seconds=60))
         assert len(log.state.messages) == 1
@@ -742,3 +753,248 @@ def test_same_revision_cannot_claim_new_attention(config: g.Config) -> None:
     path.write_bytes(gs.snapshot(gs.StatusExport("alpha", path), 1, later, later))
     collector.collect(NOW + timedelta(seconds=60), 60)
     assert attention(collector.rows["alpha"])["state"] == "unknown"
+
+
+@pytest.mark.parametrize("seconds", [True, 59, 60, 2592001])
+def test_heartbeat_must_be_bounded_and_longer_than_collection(
+    config: g.Config, seconds: object
+) -> None:
+    raw = document(config)
+    raw["heartbeat_seconds"] = seconds
+    with pytest.raises(g.GovernorError):
+        g.parse_config(raw)
+
+
+def test_four_unchanged_collections_deliver_once_then_small_heartbeat(
+    config: g.Config, tmp_path: Path
+) -> None:
+    # Refresh claims without changing revision or input. Only presentation age and
+    # collected_at change. Stay within the same drought classification.
+    from dromon.model import MessageDelivered
+
+    config = replace(
+        config, projects=(replace(config.projects[0], drought=86400),), heartbeat=600
+    )
+    paths = ProjectPaths(tmp_path, tmp_path, tmp_path)
+    with EventLog(paths.event_log) as log:
+        log.append(OperatorRegistered("ana"))
+        daemon = Daemon(
+            paths,
+            log,
+            STAMP,
+            held_scheduler(log),
+            project=ProjectConfig(governor=config),
+        )
+        collector = daemon.governor_collector
+        assert collector is not None
+        for i in range(4):
+            now = NOW + timedelta(seconds=i * 60)
+            collector.collect(now, i * 60)
+            daemon.publish_governor(now)
+            if daemon.governor_pending is not None:
+                log.append(MessageDelivered(daemon.governor_pending))
+                daemon.governor_pending = None
+        assert len(log.state.messages) == 1
+        # A fresh export at the heartbeat deadline avoids a meaningful stale change.
+        path = config.projects[0].status
+        assert path is not None
+        now = NOW + timedelta(seconds=600)
+        path.write_bytes(
+            gs.snapshot(gs.StatusExport("alpha", path), 1, text(now), STAMP)
+        )
+        collector.collect(now, 600)
+        daemon.publish_governor(now)
+        assert len(log.state.messages) == 2
+        key = daemon.governor_pending
+        assert key is not None
+        body = log.state.messages[key].body
+        assert len(body.encode()) < 512
+        assert json.loads(body)["kind"] == "governor_heartbeat"
+        assert "untrusted_excerpt" not in body
+
+
+def test_quiet_hours_defer_changed_digest_and_heartbeat(
+    config: g.Config, tmp_path: Path
+) -> None:
+    from dromon.model import MessageDelivered
+
+    config = replace(config, quiet_start=23 * 60, quiet_end=0, heartbeat=600)
+    paths = ProjectPaths(tmp_path, tmp_path, tmp_path)
+    with EventLog(paths.event_log) as log:
+        log.append(OperatorRegistered("ana"))
+        daemon = Daemon(
+            paths,
+            log,
+            STAMP,
+            held_scheduler(log),
+            project=ProjectConfig(governor=config),
+        )
+        collector = daemon.governor_collector
+        assert collector is not None
+        collector.collect(NOW, 0)
+        daemon.publish_governor(NOW)
+        assert not log.state.messages
+        assert collector.rows  # Observation continues.
+        end = NOW + timedelta(hours=1)
+        daemon.publish_governor(end)
+        key = daemon.governor_pending
+        assert key is not None
+        log.append(MessageDelivered(key))
+        before = len(log.state.messages)
+        # Enter the next quiet interval after heartbeat becomes due.
+        daemon.publish_governor(NOW + timedelta(days=1))
+        assert len(log.state.messages) == before
+
+
+def test_carriage_return_is_invalid_record_not_permanent_partial(
+    config: g.Config,
+) -> None:
+    damaged = notice().replace(b"a question", b"a\rquestion")
+    payload = damaged + notice("m-after")
+    write_notice(config, payload)
+    collector, row = collect(config)
+    assert relay(row)["cursor"] == len(payload)
+    assert relay(row)["reason"] == "invalid_notice"
+    retained = cast(list[dict[str, object]], relay(row)["retained_notices"])
+    assert [issue["id"] for issue in retained] == ["m-after"]
+    collector.collect(NOW, 60)
+    assert relay(collector.rows["alpha"])["cursor"] == len(payload)
+
+
+def test_complete_data_without_cursor_progress_reports_stall(
+    config: g.Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_notice(config, notice())
+    # Fault injection exercises the progress monitor independently of the parser.
+    monkeypatch.setattr(g, "MAX_RECORDS", 0)
+    collector, _ = collect(config)
+    collector.collect(NOW, 60)
+    assert relay(collector.rows["alpha"])["reason"] == "cursor_stalled"
+    monkeypatch.setattr(g, "MAX_RECORDS", 128)
+    collector.collect(NOW, 120)
+    assert relay(collector.rows["alpha"])["cursor"] == len(notice())
+    assert relay(collector.rows["alpha"])["reason"] != "cursor_stalled"
+
+
+def test_valid_notice_with_duplicate_key_is_rejected(config: g.Config) -> None:
+    payload = notice().replace(b'"v":1', b'"v":1,"v":1')
+    assert payload != notice()
+    write_notice(config, payload)
+    _, row = collect(config)
+    assert relay(row)["reason"] == "invalid_notice"
+    assert relay(row)["retained_notices"] == []
+
+
+def test_rotation_identity_detected_when_size_and_anchor_match(
+    config: g.Config,
+) -> None:
+    payload = notice()
+    write_notice(config, payload)
+    collector, _ = collect(config)
+    path = config.projects[0].relay
+    path.rename(path.with_suffix(".old"))
+    path.write_bytes(payload)  # Same size and identical preceding anchor.
+    path.chmod(0o600)
+    collector.collect(NOW, 60)
+    assert relay(collector.rows["alpha"])["reason"] == "rotation_gap"
+
+
+def test_attention_staleness_bound_exact_and_claimed(config: g.Config) -> None:
+    _, fresh = collect(config, NOW + timedelta(seconds=300))
+    assert attention(fresh)["state"] == "drought"
+    assert attention(fresh)["claimed"] is True
+    assert attention(fresh)["basis"] == "export_claims_human_input"
+    _, old = collect(config, NOW + timedelta(seconds=301))
+    assert attention(old)["reason"] == "stale_status"
+    assert attention(old)["claimed"] is True
+
+
+def test_excerpt_escapes_control_characters_before_outer_json(config: g.Config) -> None:
+    body = "x\x1b\r\n\t\x00\u2028"
+    write_notice(config, notice(body=body))
+    _, row = collect(config)
+    issues = cast(list[dict[str, object]], relay(row)["retained_notices"])
+    assert issues[0]["untrusted_excerpt"] == json.dumps(body, ensure_ascii=True)[1:-1]
+    assert "\x1b" not in str(issues[0]["untrusted_excerpt"])
+
+
+def test_valid_export_over_size_bound_rejected(config: g.Config) -> None:
+    path = config.projects[0].status
+    assert path is not None
+    valid = path.read_bytes()
+    # Valid JSON with padding defeats a test that only detects malformed input.
+    path.write_bytes(valid + b" " * (gs.MAX_EXPORT_BYTES + 1 - len(valid)))
+    _, row = collect(config)
+    assert attention(row)["reason"] == "status_unavailable_or_invalid"
+
+
+@pytest.mark.parametrize("terminated", [False, True])
+def test_oversized_record_marks_gap_and_advances(
+    config: g.Config, terminated: bool
+) -> None:
+    # Whitespace padding keeps the JSON valid when terminated, so removing the
+    # record bound would otherwise accept it. Clear the unrelated initial gap.
+    payload = notice().rstrip(b"\n")
+    payload += b" " * (g.MAX_LINE + 1 - len(payload))
+    if terminated:
+        payload += b"\n" + notice("m-after")
+    write_notice(config, payload)
+    collector = g.Collector(config, cursors={"alpha": g.Cursor(gap=False)})
+    collector.collect(NOW, 0)
+    cursor = collector.cursors["alpha"]
+    assert cursor.gap is True
+    assert relay(collector.rows["alpha"])["reason"] == "oversized_record"
+    assert cursor.offset == len(payload)
+
+
+def test_owner_refusal_with_simulated_uid(
+    config: g.Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A real differently owned file requires unavailable chown privileges. The
+    # adapter branch can still be checked with a simulated effective identity.
+    actual = os.getuid()
+    monkeypatch.setattr(g.os, "getuid", lambda: actual + 1)
+    assert relay(collect(config)[1])["reason"] == "source_unavailable_or_invalid"
+
+
+def test_changed_content_recurrence_and_restart_dedup(
+    config: g.Config, tmp_path: Path
+) -> None:
+    from dromon.model import MessageDelivered
+
+    paths = ProjectPaths(tmp_path, tmp_path, tmp_path)
+    with EventLog(paths.event_log) as log:
+        log.append(OperatorRegistered("ana"))
+        daemon = Daemon(
+            paths,
+            log,
+            STAMP,
+            held_scheduler(log),
+            project=ProjectConfig(governor=config),
+        )
+        collector = daemon.governor_collector
+        assert collector is not None
+        collector.collect(NOW, 0)
+        original = collector.rows["alpha"]
+        for row in (
+            original,
+            {**original, "work_state": "different_observation"},
+            original,
+        ):
+            collector.rows["alpha"] = row
+            daemon.publish_governor(NOW)
+            key = daemon.governor_pending
+            assert key is not None
+            log.append(MessageDelivered(key))
+        assert len(log.state.messages) == 3
+        restarted = Daemon(
+            paths,
+            log,
+            STAMP,
+            held_scheduler(log),
+            project=ProjectConfig(governor=config),
+        )
+        assert restarted.governor_collector is not None
+        restarted.governor_collector.rows["alpha"] = original
+        restarted.publish_governor(NOW)
+        assert len(log.state.messages) == 3

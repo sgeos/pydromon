@@ -112,6 +112,7 @@ class Config:
     projects: tuple[Project, ...]
     quiet_start: int | None = None
     quiet_end: int | None = None
+    heartbeat: int = 3600
 
     def quiet(self, now: datetime) -> bool:
         start, end = self.quiet_start, self.quiet_end
@@ -135,6 +136,7 @@ def parse_config(value: object) -> Config | None:
             "projects",
             "quiet_start_utc",
             "quiet_end_utc",
+            "heartbeat_seconds",
         },
     )
     allowed = table.get("allowed_paths")
@@ -195,12 +197,16 @@ def parse_config(value: object) -> Config | None:
     last = None if end is None else _minute(end)
     if first is not None and first == last:
         raise GovernorError("equal quiet endpoints are ambiguous")
+    heartbeat = _seconds(table.get("heartbeat_seconds", 3600))
+    if heartbeat <= max(p.interval for p in result):
+        raise GovernorError("heartbeat must exceed every collection interval")
     return Config(
         frozenset(paths),
         _id(table.get("destination")),
         tuple(sorted(result, key=lambda p: p.project)),
         first,
         last,
+        heartbeat,
     )
 
 
@@ -246,6 +252,7 @@ class Cursor:
     last_input: datetime | None = None
     rollback: bool = False
     last_now: datetime | None = None
+    stalled_passes: int = 0
 
 
 def _notice(row: dict[str, object]) -> tuple[str, dict[str, object]]:
@@ -329,7 +336,11 @@ def _relay(config: Config, project: Project, cursor: Cursor) -> dict[str, object
             data = data[:MAX_READ]
             consumed = 0
             records = 0
-            for line in data.splitlines(keepends=True)[:MAX_RECORDS]:
+            # JSON Lines has exactly one delimiter. Raw carriage returns inside
+            # a record must reach validation rather than impersonate a partial tail.
+            lines = data.split(b"\n")
+            for index, piece in enumerate(lines[:MAX_RECORDS]):
+                line = piece + b"\n" if index < len(lines) - 1 else piece
                 if not line.endswith(b"\n"):
                     # Leave a partial append for next time. An oversized record is
                     # skipped in bounded chunks and permanently records a gap.
@@ -340,9 +351,11 @@ def _relay(config: Config, project: Project, cursor: Cursor) -> dict[str, object
                     break
                 consumed += len(line)
                 records += 1
+                if len(line) > MAX_LINE:
+                    cursor.gap = True
+                    reason = "oversized_record"
+                    continue
                 try:
-                    if len(line) > MAX_LINE:
-                        raise GovernorError("oversized notice")
                     row = _json(line)
                     key, issue = _notice(row)
                     digest = hashlib.sha256(line).hexdigest()
@@ -362,11 +375,17 @@ def _relay(config: Config, project: Project, cursor: Cursor) -> dict[str, object
                 except (ValueError, UnicodeError, RecursionError):
                     cursor.gap = True
                     reason = "invalid_notice"
+            if consumed == 0 and b"\n" in data:
+                cursor.stalled_passes += 1
+            else:
+                cursor.stalled_passes = 0
             cursor.offset += consumed
             source.seek(max(0, cursor.offset - 64))
             cursor.anchor = source.read(min(64, cursor.offset))
             backlog = bounded or records == MAX_RECORDS and consumed < len(data)
-            if backlog:
+            if cursor.stalled_passes >= 2:
+                reason = "cursor_stalled"
+            elif backlog:
                 reason = "collection_backlog"
             elif consumed < len(data) and reason is None:
                 reason = "partial_record"
@@ -459,7 +478,10 @@ def _attention(
         return {
             "state": "drought" if age >= project.drought else "recent",
             "age_seconds": age,
-            "basis": "human_input" if last is not None else "explicit_enablement",
+            "basis": "export_claims_human_input"
+            if last is not None
+            else "export_claims_no_input_explicit_enablement",
+            "claimed": True,
             "last_operator_input": row["last_operator_input"],
             "snapshot_revision": revision,
         }
@@ -487,7 +509,10 @@ class Collector:
                 "project": project.project,
                 "collected_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 "relay": _relay(self.config, project, cursor),
-                "attention": _attention(self.config, project, cursor, now),
+                "attention": {
+                    **_attention(self.config, project, cursor, now),
+                    "claimed": True,
+                },
                 "work_state": "unknown",
                 "dispatch_eligibility": "unavailable_in_phase_1",
             }
@@ -526,6 +551,58 @@ def digest(document: dict[str, object]) -> tuple[str, str]:
     )
     if len(body.encode()) > 48000:
         raise GovernorError("digest exceeds byte bound")
+    # Ignore only our schema's clock-derived presentation fields, never source text.
+    stable = {key: value for key, value in document.items() if key != "quiet_hours"}
+    rows = cast(list[dict[str, object]], document.get("projects", []))
+    stable["projects"] = [
+        {
+            **{
+                key: value
+                for key, value in row.items()
+                if key not in {"collected_at", "attention"}
+            },
+            **(
+                {
+                    "attention": {
+                        key: value
+                        for key, value in cast(
+                            dict[str, object], row["attention"]
+                        ).items()
+                        if key != "age_seconds"
+                    }
+                }
+                if "attention" in row
+                else {}
+            ),
+        }
+        for row in rows
+    ]
+    identity = json.dumps(
+        stable, sort_keys=True, ensure_ascii=True, separators=(",", ":")
+    )
+    return "m-gov-" + hashlib.sha256(identity.encode()).hexdigest()[:32], body
+
+
+def delivery_id(content_id: str, revision: int) -> str:
+    """Distinguish a recurring state transition using the durable local revision."""
+    return (
+        "m-gov-" + hashlib.sha256(f"{content_id}:{revision}".encode()).hexdigest()[:32]
+    )
+
+
+def heartbeat(config: Config, now: datetime) -> tuple[str, str]:
+    """Small liveness notice without source text, bounded to one identity per slot."""
+    body = json.dumps(
+        {
+            "version": 1,
+            "kind": "governor_heartbeat",
+            "projects": len(config.projects),
+            "interval_seconds": config.heartbeat,
+            "slot": int(now.timestamp()) // config.heartbeat,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     return "m-gov-" + hashlib.sha256(body.encode()).hexdigest()[:32], body
 
 
@@ -533,7 +610,9 @@ def page(document: dict[str, object], args: dict[str, object]) -> dict[str, obje
     """Four projects per stable digest page. A changed view invalidates cursors."""
     if set(args) - {"cursor"}:
         raise GovernorError("governor digest accepts only cursor")
-    key, _ = digest(document)
+    _, body = digest(document)
+    # Pages bind the entire displayed view, including timestamps.
+    key = "m-gov-" + hashlib.sha256(body.encode()).hexdigest()[:32]
     offset = 0
     cursor = args.get("cursor")
     if cursor is not None:

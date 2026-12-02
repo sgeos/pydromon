@@ -368,6 +368,8 @@ class Daemon:
     governor_view: dict[str, object] | None = field(default=None, init=False)
     governor_pending: str | None = field(default=None, init=False)
     governor_error: str | None = field(default=None, init=False)
+    governor_last_mail_at: datetime | None = field(default=None, init=False)
+    governor_last_digest: str | None = field(default=None, init=False)
 
     _watches: set["asyncio.Task[None]"] = field(
         default_factory=lambda: set[asyncio.Task[None]](), init=False, repr=False
@@ -388,10 +390,23 @@ class Daemon:
                     and message.sender == HARNESS
                     and message.recipient
                     == OperatorAddress(self.project.governor.destination)
-                    and not message.delivered
                 ):
-                    self.governor_pending = key
-                    break
+                    if not message.delivered and self.governor_pending is None:
+                        self.governor_pending = key
+                    # Only locally recorded harness mail is examined, never a source
+                    # record. Recover semantic identity across ordinary restarts.
+                    try:
+                        prior = json.loads(message.body)
+                        if (
+                            isinstance(prior, dict)
+                            and "projects" in prior
+                            and "kind" not in prior
+                        ):
+                            self.governor_last_digest = governor.digest(
+                                cast(dict[str, object], prior)
+                            )[0]
+                    except (ValueError, TypeError, RecursionError):
+                        pass
 
     def check_awaken_profile(self, line_id: str) -> None:
         check_grok_profiles(
@@ -2501,15 +2516,25 @@ class Daemon:
     def publish_governor(self, now: datetime) -> None:
         """Use durable normal operator mail. Failed relay delivery stays pending."""
         collector = self.governor_collector
-        if collector is None:
+        if collector is None or collector.config.quiet(now):
             return
         if self.governor_pending is not None:
             if self.log.message_delivery(self.governor_pending) is False:
                 return
             self.governor_pending = None
-        key, body = governor.digest(collector.document(now))
-        if self.log.message_delivery(key) is not None:
-            return
+        content_key, body = governor.digest(collector.document(now))
+        key = governor.delivery_id(content_key, self.log.last_seq)
+        unchanged = content_key == self.governor_last_digest
+        if unchanged:
+            if self.governor_last_mail_at is None:
+                self.governor_last_mail_at = now
+            if (
+                now - self.governor_last_mail_at
+            ).total_seconds() < collector.config.heartbeat:
+                return
+            key, body = governor.heartbeat(collector.config, now)
+            if self.log.message_delivery(key) is not None:
+                return
         if self.scheduler.discloses(body):
             raise governor.GovernorError("digest disclosure refused")
         self.log.append(
@@ -2522,6 +2547,9 @@ class Daemon:
             )
         )
         self.governor_pending = key
+        self.governor_last_mail_at = now
+        if not unchanged:
+            self.governor_last_digest = content_key
         self.scheduler.on_operator_mail()
 
     async def collect_governor(self) -> None:
