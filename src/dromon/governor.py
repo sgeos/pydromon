@@ -253,6 +253,7 @@ class Cursor:
     rollback: bool = False
     last_now: datetime | None = None
     stalled_passes: int = 0
+    partial_passes: int = 0
 
 
 def _notice(row: dict[str, object]) -> tuple[str, dict[str, object]]:
@@ -328,6 +329,7 @@ def _relay(config: Config, project: Project, cursor: Cursor) -> dict[str, object
                     cursor.offset = 0
                     cursor.anchor = b""
                     cursor.gap = True
+                    cursor.partial_passes = 0
                     reason = "rotation_gap"
             cursor.identity = identity
             source.seek(cursor.offset)
@@ -376,9 +378,13 @@ def _relay(config: Config, project: Project, cursor: Cursor) -> dict[str, object
                     cursor.gap = True
                     reason = "invalid_notice"
             if consumed == 0 and b"\n" in data:
-                cursor.stalled_passes += 1
+                cursor.stalled_passes = min(2, cursor.stalled_passes + 1)
             else:
                 cursor.stalled_passes = 0
+            if consumed < len(data) and b"\n" not in data[consumed:]:
+                cursor.partial_passes = min(2, cursor.partial_passes + 1)
+            else:
+                cursor.partial_passes = 0
             cursor.offset += consumed
             source.seek(max(0, cursor.offset - 64))
             cursor.anchor = source.read(min(64, cursor.offset))
@@ -387,7 +393,7 @@ def _relay(config: Config, project: Project, cursor: Cursor) -> dict[str, object
                 reason = "cursor_stalled"
             elif backlog:
                 reason = "collection_backlog"
-            elif consumed < len(data) and reason is None:
+            elif cursor.partial_passes >= 2 or consumed < len(data) and reason is None:
                 reason = "partial_record"
             return {
                 "state": "unknown" if reason else "observed",
@@ -568,7 +574,7 @@ def digest(document: dict[str, object]) -> tuple[str, str]:
                         for key, value in cast(
                             dict[str, object], row["attention"]
                         ).items()
-                        if key != "age_seconds"
+                        if key not in {"age_seconds", "snapshot_revision"}
                     }
                 }
                 if "attention" in row

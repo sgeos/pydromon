@@ -998,3 +998,75 @@ def test_changed_content_recurrence_and_restart_dedup(
         restarted.governor_collector.rows["alpha"] = original
         restarted.publish_governor(NOW)
         assert len(log.state.messages) == 3
+
+
+def test_active_project_revisions_do_not_repeat_unchanged_digest(
+    config: g.Config, tmp_path: Path
+) -> None:
+    from dromon.model import MessageDelivered, LineCreated
+
+    config = replace(config, projects=(replace(config.projects[0], drought=86400),))
+    source_path = config.projects[0].status
+    assert source_path is not None
+    paths = ProjectPaths(tmp_path, tmp_path, tmp_path)
+    with (
+        EventLog(paths.event_log) as log,
+        EventLog(tmp_path / "managed.jsonl") as managed,
+    ):
+        log.append(OperatorRegistered("ana"))
+        daemon = Daemon(
+            paths,
+            log,
+            STAMP,
+            held_scheduler(log),
+            project=ProjectConfig(governor=config),
+        )
+        collector = daemon.governor_collector
+        assert collector is not None
+        identities: list[str] = []
+        revisions: list[int] = []
+        for i in range(4):
+            # Real unrelated managed events advance its export revision while the
+            # claimed input, notices and attention classification stay fixed.
+            managed.append(LineCreated(f"worker{i}", "claude-opus-5-5", "subscription"))
+            now = NOW + timedelta(seconds=i * 60)
+            source_path.write_bytes(
+                gs.snapshot(
+                    gs.StatusExport("alpha", source_path),
+                    managed.last_seq,
+                    text(now),
+                    STAMP,
+                )
+            )
+            collector.collect(now, i * 60)
+            identity, body = g.digest(collector.document(now))
+            identities.append(identity)
+            revisions.append(
+                json.loads(body)["projects"][0]["attention"]["snapshot_revision"]
+            )
+            daemon.publish_governor(now)
+            if daemon.governor_pending is not None:
+                log.append(MessageDelivered(daemon.governor_pending))
+                daemon.governor_pending = None
+        assert revisions == [1, 2, 3, 4]  # Still present in the actual digest body.
+        assert len(set(identities)) == 1
+        assert len(log.state.messages) == 1
+
+
+def test_persistent_partial_record_is_reported_then_recovers(config: g.Config) -> None:
+    complete, tail = notice("first"), notice("second")
+    write_notice(config, complete + tail[:20])
+    collector, row = collect(config)
+    assert relay(row)["cursor"] == len(complete)
+    collector.collect(NOW, 60)
+    for i in range(2, 6):
+        row = collector.rows["alpha"]
+        assert relay(row)["reason"] == "partial_record"
+        assert relay(row)["history_complete"] is False
+        assert relay(row)["cursor"] == len(complete)
+        collector.collect(NOW, i * 60)
+    write_notice(config, complete + tail)
+    collector.collect(NOW, 360)
+    assert relay(collector.rows["alpha"])["cursor"] == len(complete + tail)
+    assert relay(collector.rows["alpha"])["reason"] != "partial_record"
+    assert collector.cursors["alpha"].partial_passes == 0

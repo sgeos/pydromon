@@ -93,7 +93,10 @@ the anchor cannot be detected reliably. This is a residual of observing ordinary
 append files without a managed sequence protocol. Records split only at newline.
 Raw carriage returns do not end a record. Two consecutive passes that leave
 complete newline data without advancing the cursor report `cursor_stalled`,
-separately from the default history gap. Ordinary partial appends do not qualify.
+separately from the default history gap. An unterminated tail present across two
+collection passes reports `partial_record` even when the initial history gap is
+already set. Completion clears that partial-record indication. This diagnoses
+incomplete bytes without claiming that the writer is dead.
 
 **Fact.** The optional status export follows
 [GOVERNOR_STATUS.md](GOVERNOR_STATUS.md). Identity, version, integer revision,
@@ -116,9 +119,10 @@ unavailable because phase 1 files do not provide that evidence.
 ## Delivery and client reads
 
 **Fact.** The daemon builds canonical bounded JSON with stable project order and a
-content-derived identity that excludes `collected_at`, `age_seconds` and the
-clock-derived quiet-hours flag. Four unchanged collections therefore submit only
-once. Meaningful classification changes, including drought and staleness, still
+content-derived identity that excludes `collected_at`, `age_seconds`,
+`snapshot_revision` and the clock-derived quiet-hours flag. Revision remains in
+the body for inspection, but unrelated managed events do not cause new digest
+mail. Four unchanged collections therefore submit only once. Meaningful classification changes, including drought and staleness, still
 submit a new digest. Delivery identifiers also incorporate the durable local log
 revision so that a return to an earlier state can be reported. The maximum digest
 is 48000 bytes. Client page cursors bind the full view, including its time fields.
