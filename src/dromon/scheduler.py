@@ -142,6 +142,8 @@ from claude_agent_sdk import SdkMcpTool
 
 from dromon import gatesnapshot
 from dromon import spawn
+from dromon.privatefiles import open_output
+
 from dromon.activity import ActivityKind, ActivityLog, Observer, ignore
 from dromon import disclosure, disclosurecheck
 from dromon.overrides import (
@@ -9644,9 +9646,8 @@ class Scheduler:
                     )
                 os.close(parent)
                 parent = entered
-            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
             try:
-                descriptor = os.open(parts[-1], flags, 0o644, dir_fd=parent)
+                descriptor = open_output(parts[-1], mode=0o644, dir_fd=parent)
             except OSError as error:
                 if error.errno == errno.ELOOP:
                     raise _scratch_refused(
@@ -9658,7 +9659,7 @@ class Scheduler:
                         "file target", f"{path} is a directory"
                     ) from error
                 raise _scratch_refused(
-                    "operating system", f"cannot write {path}: {error.strerror}"
+                    "output safety", "cannot safely open the output file"
                 ) from error
         finally:
             os.close(parent)

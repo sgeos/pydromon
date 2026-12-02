@@ -919,12 +919,16 @@ def test_the_file_sink_must_be_under_a_protected_directory(tmp_path: Path) -> No
     protected = workdir / ".dromon"
     protected.mkdir()
     inside = workdir / "deep" / "notices.jsonl"
-    assert "protected state or runtime" in str(sink_refusal(inside, [protected]))
-    assert sink_refusal(protected / "notices.jsonl", [protected]) is None
-    assert "protected state or runtime" in str(
-        sink_refusal(tmp_path / "notices.jsonl", [protected])
+    outside_reason = (
+        "the notice file must lie under a Dromon protected state or"
+        " runtime directory, which every enabled engine sandbox denies to lines"
     )
-    assert "does not exist" in str(sink_refusal(tmp_path / "absent" / "n.jsonl", []))
+    assert sink_refusal(inside, [protected]) == outside_reason
+    assert sink_refusal(protected / "notices.jsonl", [protected]) is None
+    assert sink_refusal(tmp_path / "notices.jsonl", [protected]) == outside_reason
+    assert sink_refusal(tmp_path / "absent" / "n.jsonl", []) == (
+        "the notice file's directory does not exist"
+    )
     alias = tmp_path / "alias"
     alias.symlink_to(workdir)
     assert sink_refusal(alias / "notices.jsonl", []) is not None
@@ -1249,3 +1253,56 @@ def test_status_names_each_failing_notice_and_is_quiet_without_relays() -> None:
         "  m-1 for @ana, attempt 3, again in 20.0s:"
         " the relay command timed out after 30.0s",
     ]
+
+
+def test_file_relay_refuses_existing_hardlink_alias(tmp_path: Path) -> None:
+    protected = tmp_path / "protected"
+    protected.mkdir(mode=0o700)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"sentinel")
+    outside.chmod(0o600)
+    destination = protected / "notice.jsonl"
+    os.link(outside, destination)
+    with pytest.raises(RelayError, match="^the output file has multiple links$"):
+        FileRelay(destination, [protected]).forward(notice())
+    assert outside.read_bytes() == b"sentinel"
+    assert destination.read_bytes() == b"sentinel"
+
+
+def test_relay_checks_open_descriptor_after_name_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"sentinel")
+    outside.chmod(0o600)
+    sink = tmp_path / "sink"
+    os.link(outside, sink)
+    original = os.open
+
+    def swapped(
+        path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> int:
+        descriptor = original(path, flags, mode, dir_fd=dir_fd)
+        if path == sink:
+            sink.rename(tmp_path / "held-alias")
+            sink.write_bytes(b"replacement")
+            sink.chmod(0o600)
+        return descriptor
+
+    monkeypatch.setattr(os, "open", swapped)
+    with pytest.raises(RelayError, match="^the output file has multiple links$"):
+        FileRelay(sink, [tmp_path]).forward(notice())
+    assert outside.read_bytes() == b"sentinel"
+
+
+@pytest.mark.parametrize("code", [2, 21, 40])
+def test_relay_open_refusals_name_no_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    def refused(*args: object, **kwargs: object) -> int:
+        del args, kwargs
+        raise OSError(code, "synthetic refusal", "/private-example")
+
+    monkeypatch.setattr(os, "open", refused)
+    with pytest.raises(RelayError, match="^the notice file could not be opened$"):
+        FileRelay(tmp_path / "sink", [tmp_path]).forward(notice())

@@ -434,7 +434,10 @@ class FileRelay:
     The file is created readable and writable by its owner alone, and it is refused,
     and the notice left pending, when it is outside a protected state or runtime
     directory, is a symbolic link, is not a regular file, belongs to another user or
-    is open to group or others. **Fact.** The file grows without bound. Truncating it
+    is open to group or others, or its opened descriptor has multiple hard links.
+    This rejects pre-existing aliases. It does not defend against a concurrent
+    actor with write access to the protected directory.
+    **Fact.** The file grows without bound. Truncating it
     is the operator's, and ``tail -F`` follows a truncated file.
 
     Porting note. ``O_NOFOLLOW``, ``geteuid`` and permission bits are POSIX."""
@@ -469,9 +472,11 @@ class FileRelay:
         try:
             descriptor = os.open(self._path, flags, 0o600)
         except OSError as error:
-            raise RelayError(f"the notice file could not be opened: {error}") from error
+            raise RelayError("the notice file could not be opened") from error
         try:
             found = os.fstat(descriptor)
+            if found.st_nlink > 1:
+                raise RelayError("the output file has multiple links")
             if not stat.S_ISREG(found.st_mode):
                 raise RelayError("the notice file is not a regular file")
             if found.st_uid != os.geteuid():
@@ -486,9 +491,7 @@ class FileRelay:
                 written += os.write(descriptor, line[written:])
             os.fsync(descriptor)
         except OSError as error:
-            raise RelayError(
-                f"the notice file could not be written: {error}"
-            ) from error
+            raise RelayError("the notice file could not be written") from error
         finally:
             os.close(descriptor)
 
@@ -510,13 +513,13 @@ def sink_refusal(path: Path, state_runtime_dirs: Sequence[Path]) -> str | None:
     parent = Path(os.path.realpath(path.parent))
     real = parent / path.name
     if not parent.is_dir():
-        return f"the notice file's directory {path.parent} does not exist"
+        return "the notice file's directory does not exist"
     if not any(
         _encloses(Path(os.path.realpath(directory)), real)
         for directory in state_runtime_dirs
     ):
         return (
-            f"the notice file {path} must lie under a Dromon protected state or"
+            "the notice file must lie under a Dromon protected state or"
             " runtime directory, which every enabled engine sandbox denies to lines"
         )
     return None

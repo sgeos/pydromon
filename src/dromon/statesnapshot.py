@@ -53,6 +53,8 @@ from itertools import islice
 from pathlib import Path
 from typing import Final, cast
 
+from dromon.privatefiles import open_output
+
 from dromon.model import Event, State
 
 FORMAT_VERSION: Final = 1
@@ -710,11 +712,7 @@ def write(
     )
     body["digest"] = hashlib.sha256(canonical(body)).hexdigest()
     temporary = path.with_name(path.name + ".writing")
-    descriptor = os.open(
-        temporary,
-        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
-        0o600,
-    )
+    descriptor = open_output(temporary)
     try:
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(canonical(body))

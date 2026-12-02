@@ -64,6 +64,8 @@ from pathlib import Path
 from typing import Final, cast
 
 from dromon import spawn
+from dromon.privatefiles import open_output as open_checked_output
+
 from dromon.modulecommand import module_command
 from dromon.processes import TreeRow, attached, deepest_first, signal_if_same
 from dromon.model import (
@@ -948,7 +950,7 @@ def write_receipt(path: Path, receipt: Receipt) -> None:
         "note": receipt.note,
     }
     partial = path.with_name(f".{path.name}.{os.getpid()}")
-    descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    descriptor = open_checked_output(partial)
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         json.dump(document, handle)
         handle.flush()

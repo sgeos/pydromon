@@ -45,6 +45,8 @@ from pathlib import Path
 from typing import Final, cast
 
 from dromon import spawn
+from dromon.privatefiles import open_output, write_output_text
+
 from dromon.engine_environment import BASE_ENVIRONMENT, allowlisted
 
 DEFAULT_ENDPOINT: Final = "http://127.0.0.1:11434"
@@ -229,7 +231,7 @@ type Starter = Callable[[list[str], Mapping[str, str], Path], int]
 def _start_detached(
     command: list[str], environment: Mapping[str, str], log: Path
 ) -> int:
-    with log.open("ab") as output:
+    with os.fdopen(open_output(log, append=True), "ab") as output:
         process = spawn.start(
             command,
             stdin=subprocess.DEVNULL,
@@ -367,7 +369,7 @@ class Teacher:
             )
         except OSError as error:
             raise TeacherError(f"cannot start ollama serve: {error}") from error
-        (self.runtime_dir / PID_FILE).write_text(f"{pid}\n", encoding="ascii")
+        write_output_text(self.runtime_dir / PID_FILE, f"{pid}\n", encoding="ascii")
         deadline = self._clock() + SERVER_WAIT_SECONDS
         while self._clock() < deadline:
             if self._version() is not None:

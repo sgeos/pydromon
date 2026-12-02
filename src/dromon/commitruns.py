@@ -46,6 +46,8 @@ from typing import Final
 
 from dromon import spawn
 from dromon import workdir
+from dromon.privatefiles import write_output_text
+
 from dromon.model import COMMIT_PATTERN, ID_PATTERN
 from dromon.sandbox import SandboxError
 
@@ -563,7 +565,7 @@ def _no_filters(tree: Path) -> None:
     info = tree / ".git" / "info"
     try:
         info.mkdir(mode=0o700, exist_ok=True)
-        (info / "attributes").write_text(NO_FILTERS)
+        write_output_text(info / "attributes", NO_FILTERS)
     except OSError as error:
         raise CommitRefused(
             f"filters cannot be turned off in {tree}: {error}"
