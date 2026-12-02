@@ -1,0 +1,1 @@
+Record only gate PATH digest and directory count with snapshot receipts and validate executable targets before launch.

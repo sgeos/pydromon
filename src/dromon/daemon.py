@@ -2084,6 +2084,7 @@ class Daemon:
             config.run_slot_lease,
             config.run_queue_max_age_seconds,
             policies=config.run_policies,
+            gate_path=config.run_gate_path,
             check_only=check_only,
         )
 
@@ -2100,6 +2101,7 @@ class Daemon:
             config.run_slot_lease,
             config.run_queue_max_age_seconds,
             config.run_policies,
+            config.run_gate_path,
         )
         self.scheduler.ensure_operator(operator)
         self.log.append(
@@ -2115,6 +2117,7 @@ class Daemon:
             run_slot_lease=config.run_slot_lease,
             run_queue_max_age_seconds=config.run_queue_max_age_seconds,
             run_policies=config.run_policies,
+            run_gate_path=config.run_gate_path,
         )
         self.scheduler.kick_run_queue()
         return {"runs_digest": after, "operator": operator}
@@ -4947,6 +4950,7 @@ def run(
                 config.run_slot_lease,
                 config.run_queue_max_age_seconds,
                 policies=config.run_policies,
+                gate_path=config.run_gate_path,
             )
             check_lines_sandboxed(config, log, scheduler)
             unavailable = unavailable_sandbox_warning(config, log, scheduler)

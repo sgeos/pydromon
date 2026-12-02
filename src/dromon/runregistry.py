@@ -34,6 +34,7 @@ def fingerprint(
     slot: str | None,
     age: int,
     policies: Mapping[str, RunPolicy],
+    gate_path: str | None = None,
 ) -> str:
     """Hash the whole validated registry, independently of table ordering."""
     document = {
@@ -48,6 +49,8 @@ def fingerprint(
         "age": age,
         "policies": {name: asdict(policy) for name, policy in policies.items()},
     }
+    if gate_path is not None:
+        document["gate_path"] = gate_path
     return hashlib.sha256(
         json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()

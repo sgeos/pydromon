@@ -2663,6 +2663,11 @@ def _receipt_details(view: dict[str, object]) -> list[str]:
             details.append("starting snapshot coverage is not established")
     if view.get("snapshot") is not None and view.get("failed") is True:
         details.append("gate result: failed")
+    if view.get("gate_path_digest") is not None:
+        details.append(
+            f"PATH SHA-256: {view['gate_path_digest']}, "
+            f"{view.get('gate_path_count')} directories"
+        )
     if view.get("environment_names") is not None:
         details.append(f"environment names: {view['environment_names']}")
     if view.get("snapshot_digest") is not None:

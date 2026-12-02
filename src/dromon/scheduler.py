@@ -3068,6 +3068,7 @@ class Scheduler:
         self._facts_told: dict[str, str] = {}
         """Background process scans started during recovery, kept until they finish."""
         self._run_commands: dict[str, tuple[str, ...]] = {}
+        self._gate_path: str | None = None
         self._run_policies: dict[str, runregistry.RunPolicy] = {}
         self._registry_busy = 0
         self._run_registry_initialized = False
@@ -5860,6 +5861,7 @@ class Scheduler:
         slot_lease: str | None = None,
         queue_max_age_seconds: int = DEFAULT_QUEUE_MAX_AGE_SECONDS,
         policies: Mapping[str, runregistry.RunPolicy] | None = None,
+        gate_path: str | None = None,
         check_only: bool = False,
     ) -> None:
         """Declare the commands lines may start as runs, and the commit commands
@@ -5895,6 +5897,7 @@ class Scheduler:
                 self._commit_refs,
                 self._run_slot,
                 self._queue_max_age,
+                self._gate_path,
             )
             != (
                 commands_given.get(name),
@@ -5904,6 +5907,7 @@ class Scheduler:
                 tuple(commit_refs),
                 slot_lease,
                 queue_max_age_seconds,
+                gate_path,
             )
         }
         if (
@@ -5932,6 +5936,7 @@ class Scheduler:
         self._run_parameters = declared
         self._run_slot = slot_lease
         self._queue_max_age = queue_max_age_seconds
+        self._gate_path = gate_path
         self._run_policies = next_policies
         self._run_registry_initialized = True
 
@@ -5945,6 +5950,7 @@ class Scheduler:
             self._run_slot,
             self._queue_max_age,
             self._run_policies,
+            self._gate_path,
         )
 
     def _run_authorization(self, line_id: str, command: str) -> str:
@@ -6684,7 +6690,22 @@ class Scheduler:
                 interpreter = commitruns.interpreter_environment(
                     commitruns.daemon_interpreter()
                 )
-                environment = gatesnapshot.environment(command_dir, interpreter)
+                try:
+                    writable_roots = self._gate_writable_roots()
+                    environment = gatesnapshot.environment(
+                        command_dir,
+                        interpreter,
+                        writable_roots=writable_roots,
+                        gate_path=self._gate_path,
+                    )
+                    gatesnapshot.check_tools(
+                        argv,
+                        environment,
+                        writable_roots=writable_roots,
+                        snapshot=command_dir,
+                    )
+                except gatesnapshot.SnapshotRefused as error:
+                    raise runs.RunRefused(str(error)) from error
             # Round 17, item 3. A cancellation while the supervisor starts must not
             # leave it running with its input open, so the worker ends it unseen.
             launched = await self._process_worker.run(
@@ -6752,6 +6773,18 @@ class Scheduler:
                     ",".join(sorted(environment))
                     if snapshot_digest is not None
                     else None,
+                    hashlib.sha256(environment["PATH"].encode()).hexdigest()
+                    if snapshot_digest is not None
+                    else None,
+                    len(
+                        [
+                            entry
+                            for entry in environment["PATH"].split(os.pathsep)
+                            if entry
+                        ]
+                    )
+                    if snapshot_digest is not None
+                    else None,
                 )
                 self._log.append(started)
             except BaseException:
@@ -6807,6 +6840,39 @@ class Scheduler:
 
         task.add_done_callback(done)
         await asyncio.shield(task)
+
+    @staticmethod
+    def _gate_grant_root(path: str, workdir: Path) -> Path:
+        """Conservatively exclude the literal base of a sandbox write pattern."""
+        expanded = os.path.expanduser(path)
+        for index, char in enumerate(expanded):
+            if char in "*?[{":
+                expanded = os.path.dirname(expanded[:index])
+                break
+        found = Path(expanded)
+        return found if found.is_absolute() else workdir / found
+
+    def _gate_writable_roots(self) -> list[Path]:
+        """Exclude every configured line workdir and additional write grant."""
+        import tempfile
+
+        roots = [Path("/tmp"), Path(tempfile.gettempdir())]  # noqa: S108
+        state = self._state()
+        roots.extend(self._role_worktree(role.workdir) for role in state.roles.values())
+        for line_id in state.lines:
+            config = self.effective_config(line_id)
+            roots.append(self._workdir_of(line_id))
+            roots.extend(Path(path) for path in config.writable_paths)
+            if config.sandbox is not None:
+                filesystem = config.sandbox.document().get("filesystem", {})
+                if isinstance(filesystem, dict):
+                    roots.extend(
+                        self._gate_grant_root(path, self._workdir_of(line_id))
+                        for path in _sandbox_paths(
+                            cast(dict[str, object], filesystem).get("allowWrite")
+                        )
+                    )
+        return roots
 
     async def _make_snapshot(
         self, run_id: str, source: Path, head: str | None
@@ -18116,6 +18182,8 @@ def _run_view(
         "snapshot": started.snapshot,
         "snapshot_digest": started.snapshot_digest,
         "environment_names": started.environment_names,
+        "gate_path_digest": started.gate_path_digest,
+        "gate_path_count": started.gate_path_count,
         "tree": started.tree,
         "workdir_commit": started.workdir_commit,
         "dirty_paths": started.dirty_paths,
@@ -18325,6 +18393,11 @@ def _run_line(run: Run) -> str:
     )
     if started.snapshot_digest is not None:
         head += f", private snapshot SHA-256 {started.snapshot_digest}"
+    if started.gate_path_digest is not None:
+        head += (
+            f", PATH SHA-256 {started.gate_path_digest}, "
+            f"{started.gate_path_count} directories"
+        )
     if started.environment_names is not None:
         head += f", environment names {started.environment_names}"
     if started.execution_dir is not None:
