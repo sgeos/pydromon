@@ -880,3 +880,10 @@ subject to the existing ownership and working directory checks.
 Default deny applies only to commands that name a policy. Omitting a policy keeps
 access open to every line that meets the existing checks. Name a policy for any
 command that matters.
+
+## Governor observation
+
+**Fact.** The optional restart-only `governor` table configures deterministic
+phase 1 observation in a project without model lines. Exact source allowlists,
+collection intervals, attention thresholds, quiet hours and the required outbound
+operator route are specified in [governor observation](GOVERNOR.md).

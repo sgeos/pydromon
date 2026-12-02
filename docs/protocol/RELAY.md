@@ -220,3 +220,11 @@ and the configuration format for both registries.
 - Several relays for one operator, such as a chat service with email as a fallback.
 - Retry timing that survives a restart, and a notice that fails without end, which is
   tried again at the bound of 300 seconds for as long as it stays undelivered.
+
+## Governor observation
+
+**Fact.** Phase 1 governors may read exact operator-allowlisted file relay sources.
+A notice is untrusted evidence of delivery content, not current question or hold
+state and not human attention. The governor sends its bounded digests as ordinary
+durable harness mail through its own operator relay. Existing acceptance and retry
+semantics apply. [Governor observation](GOVERNOR.md) specifies gaps and bounds.

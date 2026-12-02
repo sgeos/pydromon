@@ -355,6 +355,11 @@ class EventLog:
         """Bounded metadata read without copying the complete project state."""
         return self._state.last_operator_input
 
+    def message_delivery(self, message_id: str) -> bool | None:
+        """One bounded mail lookup without copying the complete project state."""
+        message = self._state.messages.get(message_id)
+        return None if message is None else message.delivered
+
     @property
     def last_seq(self) -> int:
         """The sequence number of the newest event, or 0 for an empty log."""

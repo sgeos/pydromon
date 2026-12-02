@@ -89,6 +89,7 @@ SUBCOMMANDS: Final[dict[str, str]] = {
     "grok-home": "preview or replace the generated Grok home files",
     "restart": "stop the daemon and start it again from the installed code",
     "status": "show the daemon and its session lines",
+    "governor": "read the deterministic governor status or digest",
     "attach": "open an interactive client attached to one line",
     "send": "send a message to a session line or an operator",
     "questions": "list open operator questions",
@@ -3627,9 +3628,34 @@ def _fleet(arguments: argparse.Namespace) -> int:
             return _read(routed[0], arguments)
 
 
+def _governor(paths: ProjectPaths, arguments: argparse.Namespace) -> int:
+    operation = (
+        Operation.GOVERNOR_DIGEST
+        if arguments.governor_action == "digest"
+        else Operation.GOVERNOR_STATUS
+    )
+    try:
+        args: dict[str, object] = {}
+        if arguments.cursor is not None:
+            args["cursor"] = arguments.cursor
+        response = call(paths.socket, operation, args=args)
+    except DaemonNotRunning:
+        return exits.NOT_RUNNING
+    except (ProtocolError, TimeoutError, OSError) as error:
+        print(f"dromon governor: {error}", file=sys.stderr)
+        return exits.FAILURE
+    if not response.ok or response.result is None:
+        print(response.error_message, file=sys.stderr)
+        return exits.FAILURE
+    # ASCII JSON prevents source control characters from becoming terminal escapes.
+    print(json.dumps(response.result, sort_keys=True, ensure_ascii=True, indent=2))
+    return exits.OK
+
+
 IMPLEMENTED: Final[dict[str, Callable[[ProjectPaths, argparse.Namespace], int]]] = {
     "start": _start,
     "status": _status,
+    "governor": _governor,
     "stop": _stop,
     "restart": _restart,
     "check-engines": _check_engines,
@@ -4031,6 +4057,9 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
     for name, help_text in SUBCOMMANDS.items():
         command = commands.add_parser(name, help=help_text, description=help_text)
+        if name == "governor":
+            command.add_argument("governor_action", choices=("status", "digest"))
+            command.add_argument("--cursor", help="continue a governor digest page")
         if name == "check-engines":
             command.add_argument(
                 "--account",

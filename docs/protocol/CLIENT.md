@@ -685,3 +685,12 @@ and changes affecting an open or queued command are refused. No unrelated projec
 settings apply. `dromon reload --runs-only --operator NAME` sends this request and
 prints its digest. An ordinary reload continues to apply the full supported set.
 See [Supervised Runs](../architecture/RUNS.md) for authorization and receipt fields.
+
+## Governor reads
+
+**Fact.** `governor_status` takes no arguments. `governor_digest` takes only an
+optional `cursor` from the previous page. Both read the governor project itself
+and record no human attention. Four-project digest pages, fixed errors and source
+uncertainty are specified in [governor observation](GOVERNOR.md).
+The client exposes `dromon governor status` and `dromon governor digest`, with
+`--cursor` for digest continuation. They add no managed-project operation.
